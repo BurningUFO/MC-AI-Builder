@@ -1,13 +1,14 @@
 """Discover standard Builder projects and resolve their names from Minecraft chat."""
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 from threading import Lock
 from unicodedata import normalize
 from uuid import UUID
 
-from src.core.building import Building
+from src.core.building import Building, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILT_INS = {
@@ -128,7 +129,7 @@ class ProjectLibrary:
             raise ProjectError("这份工程的 building.json 无法读取，请检查项目文件。") from error
         return project.name, building, project.structure, project.preview
 
-    def archive(self, building, plan_id, kind):
+    def archive(self, building, plan_id, kind, *, design=None):
         title = key(building.name)
         slug = next((word for term, word in (("凉亭", "pavilion"), ("小屋", "cabin"), ("木屋", "cabin"),
                                               ("桥", "bridge"), ("塔", "tower")) if term in title),
@@ -147,6 +148,19 @@ class ProjectLibrary:
                     raise ProjectError("这次设计的工程文件已由玩家修改。请重新发起设计。")
             else:
                 building.write(structure)
+            if design is not None:
+                design_file = project / "terrain-design.json"
+                if design_file.is_symlink():
+                    raise ProjectError("设计文件指向了工作区之外，请检查项目目录。")
+                if design_file.exists():
+                    try:
+                        existing = json.loads(design_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as error:
+                        raise ProjectError("已有设计文件无法读取，请检查项目目录。") from error
+                    if existing != design:
+                        raise ProjectError("这次设计的工程文件已由玩家修改。请重新发起设计。")
+                else:
+                    write_json(design_file, design)
         return name
 
     def conversation_intent(self, message):

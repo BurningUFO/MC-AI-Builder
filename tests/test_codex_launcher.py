@@ -1,7 +1,10 @@
 from pathlib import Path
+import asyncio
 import os
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
+from time import monotonic
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -9,7 +12,7 @@ from unittest.mock import Mock, patch
 from src.architect.codex_budget import TOKEN_RESERVATION, CodexBudget
 from src.architect.codex_provider import CodexProvider
 from src.architect.codex_sdk import sdk_config
-from src.architect.providers import ModelBudgetExhausted
+from src.architect.providers import ModelBudgetExhausted, ModelCancelled
 from tools import mcai_launcher
 
 
@@ -22,6 +25,48 @@ class CodexLauncherTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.launcher = mcai_launcher.Launcher("")
+
+    def test_stop_interrupts_a_model_wait_and_keeps_budget_reservation(self):
+        stop, closed = Event(), Event()
+        provider = CodexProvider(budget_log=self.root / "cancel-budget.sqlite3")
+        provider.should_stop = stop.is_set
+
+        async def pending():
+            try:
+                await asyncio.sleep(60)
+            finally:
+                closed.set()
+
+        timer = Timer(0.1, stop.set)
+        timer.start()
+        start = monotonic()
+        try:
+            with self.assertRaises(ModelCancelled):
+                provider._metered({"status": "reserved"}, pending, "terrain_design")
+        finally:
+            timer.cancel()
+        self.assertLess(monotonic() - start, 3)
+        self.assertTrue(closed.is_set())
+        record, = provider.budget.records()
+        self.assertEqual(record["status"], "cancelled")
+        self.assertEqual(record["charged_tokens"], TOKEN_RESERVATION)
+
+    def test_cancelled_request_interrupts_only_its_own_model_wait(self):
+        cancelled = Event()
+        provider = CodexProvider()
+        timer = Timer(0.1, cancelled.set)
+
+        async def pending():
+            await asyncio.sleep(60)
+
+        timer.start()
+        try:
+            with provider.bind_cancel(cancelled.is_set), self.assertRaises(ModelCancelled):
+                provider._metered({"status": "reserved"}, pending, "terrain_design")
+        finally:
+            timer.cancel()
+        self.assertFalse(provider.should_stop())
+        self.assertFalse(provider.request_cancelled.get()())
 
     def test_login_runtime_and_sdk_use_the_same_independent_profile(self):
         developer = self.root / "developer"

@@ -19,7 +19,7 @@ import java.util.List;
 
 final class GhostPreview {
     private static final int MAX_BLOCKS = 4096;
-    private static final String VERSION = "2";
+    private static final String VERSION = "3";
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             ResourceLocation.tryParse(ForgeBridge.MOD_ID + ":ghost_preview"), () -> VERSION,
             NetworkRegistry.acceptMissingOr(VERSION), NetworkRegistry.acceptMissingOr(VERSION));
@@ -71,6 +71,7 @@ final class GhostPreview {
 
     static void show(ServerPlayer viewer, JsonObject review) {
         List<Cell> cells = new ArrayList<>();
+        boolean append = false;
         for (var element : review.getAsJsonArray("changes")) {
             JsonObject row = element.getAsJsonObject();
             String change = row.get("category").getAsString();
@@ -85,28 +86,31 @@ final class GhostPreview {
                         removal || change.equals("conflict")));
             }
             if (cells.size() == MAX_BLOCKS) {
-                break;
+                send(viewer, cells, append);
+                append = true;
+                cells = new ArrayList<>();
             }
         }
-        send(viewer, cells);
+        if (!cells.isEmpty() || !append) send(viewer, cells, append);
     }
 
     static void clear(ServerPlayer viewer) {
-        send(viewer, List.of());
+        send(viewer, List.of(), false);
     }
 
-    private static void send(ServerPlayer viewer, List<Cell> cells) {
+    private static void send(ServerPlayer viewer, List<Cell> cells, boolean append) {
         if (CHANNEL.isRemotePresent(viewer.connection.connection)) {
             CHANNEL.send(PacketDistributor.PLAYER.with(() -> viewer),
-                    new Projection(viewer.level().dimension().location(), cells));
+                    new Projection(viewer.level().dimension().location(), List.copyOf(cells), append));
         }
     }
 
     record Cell(BlockPos pos, BlockState state, boolean removal) {}
 
-    record Projection(ResourceLocation dimension, List<Cell> cells) {
+    record Projection(ResourceLocation dimension, List<Cell> cells, boolean append) {
         void write(FriendlyByteBuf buf) {
             buf.writeResourceLocation(dimension);
+            buf.writeBoolean(append);
             buf.writeVarInt(cells.size());
             for (Cell cell : cells) {
                 buf.writeBlockPos(cell.pos());
@@ -117,6 +121,7 @@ final class GhostPreview {
 
         static Projection read(FriendlyByteBuf buf) {
             ResourceLocation dimension = buf.readResourceLocation();
+            boolean append = buf.readBoolean();
             int size = buf.readVarInt();
             if (size < 0 || size > MAX_BLOCKS) {
                 throw new IllegalArgumentException("Invalid Builder projection size");
@@ -125,7 +130,7 @@ final class GhostPreview {
             for (int index = 0; index < size; index++) {
                 cells.add(new Cell(buf.readBlockPos(), Block.stateById(buf.readVarInt()), buf.readBoolean()));
             }
-            return new Projection(dimension, List.copyOf(cells));
+            return new Projection(dimension, List.copyOf(cells), append);
         }
     }
 }

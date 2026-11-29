@@ -38,7 +38,6 @@ import java.util.UUID;
 /** All methods run on the Minecraft server thread. The model runtime only polls and stages. */
 final class ArchitectService {
     private static final long REQUEST_LIFETIME = Duration.ofMinutes(3).toMillis();
-    private static final long TERRAIN_REQUEST_LIFETIME = Duration.ofMinutes(18).toMillis();
     private static final long RUNTIME_HEARTBEAT = Duration.ofSeconds(6).toNanos();
     private static final Set<String> APPROVALS = Set.of("批准", "可以", "建吧", "同意", "开工", "approve", "go ahead");
     private static final Set<String> REJECTIONS = Set.of("拒绝", "先别建", "不批准", "取消", "取消方案", "reject", "cancel");
@@ -72,7 +71,9 @@ final class ArchitectService {
         Request(JsonObject input, UUID siteJob) {
             this.input = input;
             this.siteJob = siteJob;
-            expires = System.currentTimeMillis() + (input.has("terrain_design") ? TERRAIN_REQUEST_LIFETIME : REQUEST_LIFETIME);
+            // A terrain design can involve several independently bounded model and Blender
+            // calls. It stays pending until completed, replaced or rejected by the player.
+            expires = input.has("terrain_design") ? Long.MAX_VALUE : System.currentTimeMillis() + REQUEST_LIFETIME;
             input.addProperty("request_id", id.toString());
         }
     }
@@ -156,6 +157,19 @@ final class ArchitectService {
             case "design" -> {
                 if (parts.length != 2) {
                     throw Wire.invalid("请提供在地形上设计的建筑需求。");
+                }
+                if (parts[1].equals("retry")) {
+                    if (session.draft == null || !session.draft.terrain() || session.draft.base != null) {
+                        throw Wire.conflict("no_draft", "没有可重新审阅的初始地形候选。");
+                    }
+                    if (!runtimeOnline()) {
+                        tell(player, "Agent 未连接。请查看启动器。");
+                        return;
+                    }
+                    queue(player, session, "重新核对已保存的地形候选", false, false, null, "new");
+                    session.request.input.addProperty("terrain_retry", true);
+                    tell(player, "正在重新核对已保存的蓝图和现场。");
+                    return;
                 }
                 boolean amend = session.active != null && session.active.equals(currentJob()) && construction.terrainJob();
                 requestTerrain(player, session, parts[1].strip(), amend);

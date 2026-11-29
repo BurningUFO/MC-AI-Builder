@@ -1189,14 +1189,7 @@ final class ConstructionService {
         }
         JsonObject stock = materials(current.supply.owner);
         boolean missing = Warehouse.missing(stock);
-        boolean canClear = current.preparing() && current.steps.subList(current.cursor, current.steps.size())
-                .stream().takeWhile(WorkStep::clearance).allMatch(step -> {
-                    Item need = Warehouse.item(step);
-                    JsonObject row = stock.getAsJsonObject("requirements").getAsJsonObject(Warehouse.id(need));
-                    return Warehouse.optionalTool(step) || need == net.minecraft.world.item.Items.AIR
-                            || row != null && row.get("missing").getAsInt() == 0;
-                });
-        if (missing && !canClear) {
+        if (nextSupplyMissing(current.supply.owner)) {
             pause("awaiting_materials");
             current.supply.phase = "supply_check";
             if (current.scaffolds.isEmpty()) {
@@ -1210,8 +1203,14 @@ final class ConstructionService {
             pendingStockVisit = null;
             current.state = State.RUNNING;
             current.reason = null;
-            current.supply.phase = missing ? "preparing" : "ready";
+            current.supply.phase = missing ? "working" : "ready";
         }
+    }
+
+    private boolean nextSupplyMissing(UUID owner) {
+        if (current.cursor >= current.steps.size()) return false;
+        List<WorkStep> next = current.needsScaffoldDirt ? scaffoldDirt() : List.of(current.steps.get(current.cursor));
+        return Warehouse.missing(supplySummary(owner, next, 0));
     }
 
     private List<WorkStep> scaffoldDirt() {
@@ -2518,7 +2517,8 @@ final class ConstructionService {
                 }
             }
             JsonObject offer = current.planning.claim(current, owner, level.getGameTime(), data.has("request_id"),
-                    choices, this::readyForPriority, brain, cleanupOnly);
+                    choices, this::readyForPriority, brain, cleanupOnly,
+                    worker.position() == null ? null : BlockPos.containing(worker.position()));
             if (offer.size() > 0) {
                 offer.addProperty("job_id", current.plan.id().toString());
                 offer.addProperty("building_version", current.plan.version());
@@ -2617,8 +2617,22 @@ final class ConstructionService {
     private boolean readyForPriority(WorkStep step) {
         BlockPos pos = step.pos();
         if (!site.canWorkAt(level, pos) || !level.hasChunkAt(pos) || !level.getBlockState(pos).isAir()
-                || !level.getBlockState(pos.below()).isFaceSturdy(level, pos.below(), Direction.UP)
                 || !step.after().canSurvive(level, pos)) {
+            return false;
+        }
+        boolean anchored = level.getBlockState(pos.below()).isFaceSturdy(level, pos.below(), Direction.UP);
+        for (Direction direction : current.plan.terrain() == null ? new Direction[0] : Direction.values()) {
+            if (anchored) {
+                break;
+            }
+            BlockPos neighbor = pos.relative(direction);
+            if (level.hasChunkAt(neighbor)
+                    && level.getBlockState(neighbor).isFaceSturdy(level, neighbor, direction.getOpposite())) {
+                anchored = true;
+                break;
+            }
+        }
+        if (!anchored) {
             return false;
         }
         try {
@@ -2653,8 +2667,8 @@ final class ConstructionService {
                 if (!supplyNeeded()) {
                     throw Wire.conflict("supply_already_ready", "下一步所需物品已经在 NPC 背包里。");
                 }
-            } else if (!scaffoldWork && current.supply != null && Warehouse.missing(materials(owner))) {
-                throw Wire.conflict("awaiting_materials", "先解决授权库存中的实际缺口。");
+            } else if (!scaffoldWork && current.supply != null && nextSupplyMissing(owner)) {
+                throw Wire.conflict("awaiting_materials", "先准备下一步所需的材料。");
             }
         }
         switch (strategy) {
@@ -2941,6 +2955,9 @@ final class ConstructionService {
     }
 
     void planningHint(String message, boolean brain) {
+        // A new player instruction can describe a changed route or a manual rescue.
+        // Keep the per-attempt bound for each decision, but permit a fresh recovery.
+        current.planning.resetAttempts();
         current.planning.hint(message);
         if (brain && current.planning.action() == null && atBrainCheckpoint()) {
             requestBrain("player_hint");

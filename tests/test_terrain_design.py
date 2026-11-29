@@ -7,8 +7,10 @@ from uuid import uuid4
 
 from src.architect.design import DesignError
 from src.architect.grammar import generate_roof
+from src.architect.geometry_expression import predicate
+from src.architect.providers import InvalidOutput
 from src.architect.runtime import SessionStore
-from src.architect.terrain_design import ARTIFACTS, apply_patch, build_candidate, handle, json_hash, scene_terrain, verify_effect
+from src.architect.terrain_design import ARTIFACTS, apply_patch, build_candidate, decode, handle, json_hash, scene_terrain, verify_effect
 from src.core.building import Building, write_json
 
 
@@ -46,6 +48,80 @@ class TerrainDesignTests(unittest.TestCase):
         patch = {**self.window, "modules": [fill("glass", [2, 0, 0], [2, 2, 0])]}
         with self.assertRaisesRegex(DesignError, "未选中"):
             apply_patch(self.design, {"sections": [patch]}, {})
+
+    def test_curved_section_is_a_real_editable_blueprint(self):
+        curve = {"mode": "curve", "from": [0, 1, 4], "control_a": [0, 5, 4],
+                 "control_b": [6, 5, 4], "to": [6, 1, 4], "block": "minecraft:stone_bricks"}
+        section = {"id": "arch", "role": "structure", "modules": [curve]}
+        design = {**self.design, "sections": [*self.design["sections"], section]}
+        identity = {"plan_id": str(uuid4()), "building_id": "voxel_curve", "version": 1,
+                    "origin": (0, 65, 0), "rotation": 0}
+        before, old_plan = build_candidate(design, {}, **identity)
+        arch = {pos for pos in before.blocks if pos[2] == 4}
+        self.assertIn((0, 1, 4), arch)
+        self.assertIn((6, 1, 4), arch)
+        self.assertTrue(any(pos[1] > 1 for pos in arch))
+        patch = {**section, "modules": [{**curve, "block": "minecraft:oak_planks"}]}
+        edited, count = apply_patch(design, {"sections": [patch]}, {})
+        after, new_plan = build_candidate(edited, {}, **{**identity, "version": 2})
+        self.assertEqual(count, len(arch))
+        self.assertTrue(all(after.blocks[pos].state.block_id == "minecraft:oak_planks" for pos in arch))
+        self.assertNotEqual(old_plan["model_sha256"], new_plan["model_sha256"])
+
+    def test_curve_rejects_nonplanar_and_out_of_bounds_controls(self):
+        curve = {"mode": "curve", "from": [0, 1, 4], "control_a": [0, 5, 4],
+                 "control_b": [6, 5, 5], "to": [6, 1, 4], "block": "minecraft:stone"}
+        section = {"id": "arch", "role": "structure", "modules": [curve]}
+        design = {**self.design, "sections": [*self.design["sections"], section]}
+        identity = {"plan_id": str(uuid4()), "building_id": "voxel_curve", "version": 1,
+                    "origin": (0, 65, 0), "rotation": 0}
+        with self.assertRaises(DesignError):
+            build_candidate(design, {}, **identity)
+        curve["control_b"] = [129, 5, 4]
+        with self.assertRaises(DesignError):
+            build_candidate(design, {}, **identity)
+
+    def test_field_expresses_a_ring_and_preserves_other_sections_on_revision(self):
+        field = {"mode": "field", "from": [0, 1, 5], "to": [8, 3, 13],
+                 "where": "9 <= (x-4)*(x-4)+(z-9)*(z-9) <= 16",
+                 "block": "minecraft:stone_bricks"}
+        section = {"id": "tower", "role": "structure", "modules": [field]}
+        design = {**self.design, "sections": [*self.design["sections"], section]}
+        identity = {"plan_id": str(uuid4()), "building_id": "voxel_field", "version": 1,
+                    "origin": (0, 65, 0), "rotation": 0}
+        before, old_plan = build_candidate(design, {}, **identity)
+        self.assertIn((4, 1, 5), before.blocks)
+        self.assertNotIn((4, 1, 9), before.blocks)
+        patch = {**section, "modules": [{**field, "where": field["where"] + " and y < 3"}]}
+        edited, count = apply_patch(design, {"sections": [patch]}, {})
+        after, new_plan = build_candidate(edited, {}, **{**identity, "version": 2})
+        self.assertGreater(count, 0)
+        self.assertEqual(before.blocks[(0, 0, 0)], after.blocks[(0, 0, 0)])
+        self.assertNotEqual(old_plan["model_sha256"], new_plan["model_sha256"])
+
+    def test_field_cannot_execute_code_or_exhaust_arithmetic(self):
+        for source in ("__import__('os').system('whoami')", "x.__class__", "x ** 999999", "[x for x in (1,)]"):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                predicate(source)
+        with self.assertRaises(ValueError):
+            predicate("x // (y-y)")((1, 2, 3))
+        with self.assertRaises(ValueError):
+            predicate("1000000 * 1000000")((1, 2, 3))
+
+    def test_model_response_keeps_parametric_geometry_through_decode(self):
+        field = {"mode": "field", "from": [0, 1, 5], "to": [8, 1, 13],
+                 "where": "(x-4)*(x-4)+(z-9)*(z-9)<=16", "block": "minecraft:stone",
+                 "properties": None}
+        response = {"action": "design", "reason": "圆形庭院", "name": "Courtyard",
+                    "placement": {"origin": [0, 0, 0], "rotation": 0, "footprint": self.design["footprint"]},
+                    "sections": [{"id": "court", "role": "structure", "modules": [field]}],
+                    "excavation": [], "landings": [], "observe": None}
+        decision = decode(json.dumps(response), "design")
+        model, _ = build_candidate({**decision, "footprint": decision["placement"]["footprint"]}, {},
+                                   plan_id=str(uuid4()), building_id="voxel_field", version=1,
+                                   origin=(0, 65, 0), rotation=0)
+        self.assertIn((4, 1, 9), model.blocks)
+        self.assertNotIn((0, 1, 5), model.blocks)
 
     def test_adjacent_tables_require_a_native_placement_alternative(self):
         table = {"mode": "fill", "block": "handcrafted:spruce_table", "from": [0, 1, 1], "to": [1, 1, 1]}
@@ -107,6 +183,36 @@ class TerrainDesignTests(unittest.TestCase):
             verify_effect(effect, model, model, before, facts([2, 0, -1], False))
         proof = verify_effect(effect, model, model, before, facts([2, -1, -1], True))
         self.assertEqual(proof["after"]["local"], [2, -1, -1])
+
+    def test_invalid_design_response_is_retried_once_before_staging(self):
+        original = {**self.design, "action": "design", "reason": "地形设计",
+                    "placement": {"origin": [0, 0, 0], "rotation": 0, "footprint": self.design["footprint"]}}
+        with TemporaryDirectory() as temp:
+            identifier = str(uuid4())
+            runtime = Mock(store=SessionStore(Path(temp)), projects=None, share_observations=False, clean=str)
+            runtime.proposal_id.return_value = identifier
+            runtime.client.survey.return_value = {"features": []}
+            runtime.client.stage.side_effect = lambda _, mode, plan, **kwargs: {
+                "new_version": {"origin": plan["origin"], "rotation": plan["rotation"]},
+                "changes": [], "terrain_sha256": json_hash(plan["terrain"]),
+                "terrain": {"foundation_contacts": [], "structure_blocks": 18, "foundation_blocks": 2}}
+            runtime.provider.terrain_with_metrics.side_effect = [
+                InvalidOutput("bad schema"), (original, {}), ({"action": "pass", "reason": "通过"}, {})]
+
+            def render(_, folder, _field, _mark, _plan, report):
+                write_json(folder / "review.json", report)
+                for name in ARTIFACTS:
+                    (folder / name).write_bytes(b"test artifact")
+                return ARTIFACTS
+
+            request = {"request_id": str(uuid4()), "terrain_design": "new",
+                       "suggested_origin": [0, 50, 0], "player_id": "tester"}
+            with patch("src.architect.terrain_design.render", side_effect=render):
+                handle(runtime, request, "地形设计")
+            calls = runtime.provider.terrain_with_metrics.call_args_list
+            self.assertEqual([call.args[0] for call in calls], ["design", "design", "reflect"])
+            self.assertIn("response schema", calls[1].args[1]["validation"])
+            self.assertEqual(runtime.client.stage.call_count, 2)
 
     def test_reflection_gets_one_correction_for_the_same_unmet_condition(self):
         original = {**self.design, "action": "design", "reason": "地形设计",

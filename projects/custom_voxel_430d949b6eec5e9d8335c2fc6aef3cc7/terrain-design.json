@@ -1,0 +1,3499 @@
+{
+  "name": "折岚庄园",
+  "sections": [
+    {
+      "id": "stone_piers",
+      "role": "foundation",
+      "modules": [
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            -1,
+            -7
+          ],
+          "to": [
+            3,
+            0,
+            -7
+          ],
+          "where": "x==-13 or x==-1 or x==3",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -9,
+            -4,
+            -7
+          ],
+          "to": [
+            -5,
+            0,
+            -7
+          ],
+          "where": "x==-9 or x==-5",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            7,
+            -2,
+            -7
+          ],
+          "to": [
+            7,
+            0,
+            -7
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            11,
+            -4,
+            -7
+          ],
+          "to": [
+            13,
+            0,
+            -7
+          ],
+          "where": "x!=12",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -13,
+            -1,
+            -4
+          ],
+          "to": [
+            -13,
+            0,
+            -4
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -9,
+            -4,
+            -4
+          ],
+          "to": [
+            -9,
+            0,
+            -4
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -3,
+            -4
+          ],
+          "to": [
+            -5,
+            0,
+            -4
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -1,
+            0,
+            -4
+          ],
+          "to": [
+            3,
+            0,
+            -4
+          ],
+          "where": "x==-1 or x==3",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            7,
+            -1,
+            -4
+          ],
+          "to": [
+            7,
+            0,
+            -4
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            11,
+            -2,
+            -4
+          ],
+          "to": [
+            11,
+            0,
+            -4
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            13,
+            -3,
+            -4
+          ],
+          "to": [
+            13,
+            0,
+            -4
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            0,
+            0
+          ],
+          "to": [
+            3,
+            0,
+            0
+          ],
+          "where": "(x+13)%8==0",
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -9,
+            -1,
+            0
+          ],
+          "to": [
+            7,
+            0,
+            0
+          ],
+          "where": "x==-9 or x==7",
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            11,
+            -2,
+            0
+          ],
+          "to": [
+            13,
+            0,
+            0
+          ],
+          "where": "x!=12",
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            0,
+            3
+          ],
+          "to": [
+            -9,
+            0,
+            3
+          ],
+          "where": "x==-13 or x==-9",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -5,
+            -2,
+            3
+          ],
+          "to": [
+            13,
+            0,
+            3
+          ],
+          "where": "x==-5 or x==10 or x==13",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            6,
+            -1,
+            3
+          ],
+          "to": [
+            6,
+            0,
+            3
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            -2,
+            6
+          ],
+          "to": [
+            -9,
+            0,
+            6
+          ],
+          "where": "x==-13 or x==-9",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -3,
+            6
+          ],
+          "to": [
+            -5,
+            0,
+            6
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            6,
+            -3,
+            8
+          ],
+          "to": [
+            6,
+            0,
+            8
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            10,
+            -4,
+            8
+          ],
+          "to": [
+            10,
+            0,
+            8
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            13,
+            -5,
+            8
+          ],
+          "to": [
+            13,
+            0,
+            8
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            -3,
+            9
+          ],
+          "to": [
+            -9,
+            0,
+            9
+          ],
+          "where": "x==-13 or x==-9",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -4,
+            9
+          ],
+          "to": [
+            -5,
+            0,
+            9
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            -4,
+            13
+          ],
+          "to": [
+            -9,
+            0,
+            13
+          ],
+          "where": "x==-13 or x==-9",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -5,
+            13
+          ],
+          "to": [
+            -5,
+            0,
+            13
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -9,
+            -5,
+            15
+          ],
+          "to": [
+            -9,
+            0,
+            15
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -4,
+            -4,
+            9
+          ],
+          "to": [
+            5,
+            -3,
+            9
+          ],
+          "where": "x==-4 or x==0 or (x==5 and y==-3)",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -4,
+            -5,
+            14
+          ],
+          "to": [
+            5,
+            -3,
+            14
+          ],
+          "where": "x==-4 or x==0 or x==5",
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            0,
+            -6,
+            14
+          ],
+          "to": [
+            0,
+            -6,
+            14
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -4,
+            -2,
+            4
+          ],
+          "to": [
+            5,
+            0,
+            4
+          ],
+          "where": "x==-4 or x==5",
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            0,
+            -1,
+            4
+          ],
+          "to": [
+            0,
+            0,
+            4
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -4,
+            -4,
+            7
+          ],
+          "to": [
+            -4,
+            0,
+            7
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            0,
+            -3,
+            7
+          ],
+          "to": [
+            0,
+            0,
+            7
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            5,
+            -2,
+            7
+          ],
+          "to": [
+            5,
+            0,
+            7
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -13,
+            0,
+            -7
+          ],
+          "to": [
+            13,
+            0,
+            -7
+          ],
+          "block": "minecraft:stripped_spruce_log",
+          "properties": {
+            "axis": "x"
+          }
+        },
+        {
+          "mode": "curve",
+          "from": [
+            -9,
+            -3,
+            -7
+          ],
+          "to": [
+            -5,
+            -3,
+            -7
+          ],
+          "control_a": [
+            -9,
+            1,
+            -7
+          ],
+          "control_b": [
+            -5,
+            1,
+            -7
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -4,
+            -3,
+            14
+          ],
+          "to": [
+            5,
+            -3,
+            14
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            -2,
+            -9
+          ],
+          "to": [
+            0,
+            -2,
+            -9
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            -2,
+            -8
+          ],
+          "to": [
+            0,
+            -1,
+            -8
+          ],
+          "block": "minecraft:cobblestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            -2,
+            -10
+          ],
+          "to": [
+            0,
+            -2,
+            -10
+          ],
+          "block": "minecraft:stone_brick_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            -1,
+            -9
+          ],
+          "to": [
+            0,
+            -1,
+            -9
+          ],
+          "block": "minecraft:stone_brick_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            0,
+            -8
+          ],
+          "to": [
+            0,
+            0,
+            -8
+          ],
+          "block": "minecraft:stone_brick_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        }
+      ]
+    },
+    {
+      "id": "decks",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            1,
+            -7
+          ],
+          "to": [
+            13,
+            13,
+            0
+          ],
+          "where": "y%4==1",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            1,
+            1
+          ],
+          "to": [
+            -5,
+            9,
+            7
+          ],
+          "where": "y%4==1",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            6,
+            1,
+            1
+          ],
+          "to": [
+            13,
+            13,
+            9
+          ],
+          "where": "y%4==1",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -5,
+            1,
+            8
+          ],
+          "to": [
+            6,
+            9,
+            14
+          ],
+          "where": "y%4==1",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -2,
+            8
+          ],
+          "to": [
+            6,
+            -2,
+            14
+          ],
+          "block": "minecraft:polished_andesite"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -1,
+            8
+          ],
+          "to": [
+            6,
+            0,
+            8
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -1,
+            9
+          ],
+          "to": [
+            -5,
+            0,
+            13
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            6,
+            -1,
+            9
+          ],
+          "to": [
+            6,
+            0,
+            13
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            -1,
+            14
+          ],
+          "to": [
+            6,
+            0,
+            14
+          ],
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -2,
+            -1,
+            14
+          ],
+          "to": [
+            -2,
+            0,
+            14
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            0,
+            -1,
+            14
+          ],
+          "to": [
+            0,
+            0,
+            14
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            3,
+            -1,
+            14
+          ],
+          "to": [
+            3,
+            0,
+            14
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            5,
+            -1,
+            14
+          ],
+          "to": [
+            5,
+            0,
+            14
+          ]
+        },
+        {
+          "mode": "field",
+          "from": [
+            -2,
+            -1,
+            14
+          ],
+          "to": [
+            5,
+            0,
+            14
+          ],
+          "where": "(x+2)%5==0 or x%5==0",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -14,
+            1,
+            5
+          ],
+          "to": [
+            -4,
+            13,
+            15
+          ],
+          "where": "y%4==1 and (x+9)*(x+9)+(z-10)*(z-10)<=29",
+          "block": "minecraft:dark_oak_planks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -4,
+            1,
+            1
+          ],
+          "to": [
+            5,
+            1,
+            7
+          ],
+          "block": "minecraft:polished_andesite"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -4,
+            1,
+            1
+          ],
+          "to": [
+            5,
+            1,
+            7
+          ],
+          "where": "(4*x*x+7*(z-4)*(z-4)-39)//31==0",
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            0,
+            1,
+            1
+          ],
+          "to": [
+            0,
+            1,
+            7
+          ],
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -4,
+            1,
+            4
+          ],
+          "to": [
+            5,
+            1,
+            4
+          ],
+          "block": "quark:polished_limestone"
+        }
+      ]
+    },
+    {
+      "id": "wings",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            2,
+            -7
+          ],
+          "to": [
+            13,
+            15,
+            -7
+          ],
+          "where": "not ((y-2)%4<2 and (x+15)%5<2) or x==13",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            2,
+            0
+          ],
+          "to": [
+            13,
+            15,
+            0
+          ],
+          "where": "not ((y-2)%4<2 and (x+15)%5<2) or x==13",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            2,
+            -6
+          ],
+          "to": [
+            -13,
+            15,
+            -1
+          ],
+          "where": "not ((y-2)%4<2 and (z==-5 or z==-3))",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            13,
+            2,
+            -6
+          ],
+          "to": [
+            13,
+            15,
+            -1
+          ],
+          "where": "not ((y-2)%4<2 and (z==-5 or z==-3))",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            2,
+            1
+          ],
+          "to": [
+            -13,
+            11,
+            6
+          ],
+          "where": "not ((y-2)%4<2 and (z+1)%3==0)",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -5,
+            2,
+            1
+          ],
+          "to": [
+            -5,
+            11,
+            6
+          ],
+          "where": "not ((y-2)%4<2 and (z+1)%3==0)",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -13,
+            2,
+            7
+          ],
+          "to": [
+            -5,
+            11,
+            7
+          ],
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            6,
+            2,
+            1
+          ],
+          "to": [
+            6,
+            15,
+            8
+          ],
+          "where": "not ((y-2)%4<2 and (z==2 or z==5 or z==7))",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            13,
+            2,
+            1
+          ],
+          "to": [
+            13,
+            15,
+            8
+          ],
+          "where": "not ((y-2)%4<2 and (z==2 or z==5 or z==7))",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            6,
+            2,
+            9
+          ],
+          "to": [
+            13,
+            15,
+            9
+          ],
+          "where": "not ((y-2)%4<2 and (x==9 or x==11))",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -5,
+            2,
+            9
+          ],
+          "to": [
+            -5,
+            11,
+            13
+          ],
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            6,
+            2,
+            9
+          ],
+          "to": [
+            6,
+            11,
+            13
+          ],
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -5,
+            2,
+            8
+          ],
+          "to": [
+            6,
+            11,
+            8
+          ],
+          "where": "not ((y-2)%4<2 and (x+8)%5<2)",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -5,
+            2,
+            14
+          ],
+          "to": [
+            6,
+            11,
+            14
+          ],
+          "where": "not ((y-2)%4<2 and (x+8)%5<2)",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "framing",
+          "from": [
+            -13,
+            2,
+            -7
+          ],
+          "to": [
+            13,
+            15,
+            0
+          ],
+          "block": "minecraft:stripped_spruce_log",
+          "spacing": 5
+        },
+        {
+          "mode": "framing",
+          "from": [
+            -13,
+            2,
+            0
+          ],
+          "to": [
+            -5,
+            11,
+            7
+          ],
+          "block": "minecraft:stripped_spruce_log",
+          "spacing": 4
+        },
+        {
+          "mode": "framing",
+          "from": [
+            6,
+            2,
+            0
+          ],
+          "to": [
+            13,
+            15,
+            9
+          ],
+          "block": "minecraft:stripped_spruce_log",
+          "spacing": 4
+        },
+        {
+          "mode": "framing",
+          "from": [
+            -5,
+            2,
+            8
+          ],
+          "to": [
+            6,
+            11,
+            14
+          ],
+          "block": "minecraft:stripped_spruce_log",
+          "spacing": 4
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            4,
+            -7
+          ],
+          "to": [
+            13,
+            12,
+            -7
+          ],
+          "where": "y%4==0 and (x+13)%5!=0",
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            4,
+            0
+          ],
+          "to": [
+            13,
+            12,
+            0
+          ],
+          "where": "y%4==0 and (x+13)%5!=0",
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            4,
+            -6
+          ],
+          "to": [
+            -13,
+            12,
+            -1
+          ],
+          "where": "y%4==0",
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            13,
+            4,
+            -6
+          ],
+          "to": [
+            13,
+            12,
+            -1
+          ],
+          "where": "y%4==0",
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -12,
+            2,
+            -7
+          ],
+          "to": [
+            12,
+            15,
+            -7
+          ],
+          "where": "(y-2)%4<2 and (x+15)%5<2",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -12,
+            2,
+            0
+          ],
+          "to": [
+            12,
+            15,
+            0
+          ],
+          "where": "(y-2)%4<2 and (x+15)%5<2",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            2,
+            -5
+          ],
+          "to": [
+            -13,
+            15,
+            -3
+          ],
+          "where": "(y-2)%4<2 and z!=-4",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            13,
+            2,
+            -5
+          ],
+          "to": [
+            13,
+            15,
+            -3
+          ],
+          "where": "(y-2)%4<2 and z!=-4",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            2,
+            2
+          ],
+          "to": [
+            -13,
+            11,
+            5
+          ],
+          "where": "(y-2)%4<2 and (z+1)%3==0",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -5,
+            2,
+            2
+          ],
+          "to": [
+            -5,
+            11,
+            5
+          ],
+          "where": "(y-2)%4<2 and (z+1)%3==0",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            6,
+            2,
+            2
+          ],
+          "to": [
+            6,
+            15,
+            7
+          ],
+          "where": "(y-2)%4<2 and (z==2 or z==5 or z==7)",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            13,
+            2,
+            2
+          ],
+          "to": [
+            13,
+            15,
+            7
+          ],
+          "where": "(y-2)%4<2 and (z==2 or z==5 or z==7)",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            9,
+            2,
+            9
+          ],
+          "to": [
+            11,
+            15,
+            9
+          ],
+          "where": "(y-2)%4<2 and x!=10",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -3,
+            2,
+            8
+          ],
+          "to": [
+            3,
+            11,
+            8
+          ],
+          "where": "(y-2)%4<2 and (x+3)%5<2",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -3,
+            2,
+            14
+          ],
+          "to": [
+            3,
+            11,
+            14
+          ],
+          "where": "(y-2)%4<2 and (x+3)%5<2",
+          "block": "minecraft:glass"
+        }
+      ]
+    },
+    {
+      "id": "round_tower",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "field",
+          "from": [
+            -14,
+            2,
+            5
+          ],
+          "to": [
+            -4,
+            15,
+            15
+          ],
+          "where": "((x+9)*(x+9)+(z-10)*(z-10)-18)//12==0",
+          "block": "quark:limestone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -14,
+            4,
+            5
+          ],
+          "to": [
+            -4,
+            12,
+            15
+          ],
+          "where": "y%4==0 and ((x+9)*(x+9)+(z-10)*(z-10)-18)//12==0",
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -14,
+            2,
+            10
+          ],
+          "to": [
+            -14,
+            15,
+            10
+          ],
+          "where": "(y-2)%4<2",
+          "block": "minecraft:light_blue_stained_glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -10,
+            2,
+            15
+          ],
+          "to": [
+            -9,
+            15,
+            15
+          ],
+          "where": "(y-2)%4<2",
+          "block": "minecraft:light_blue_stained_glass"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -15,
+            16,
+            4
+          ],
+          "to": [
+            -3,
+            16,
+            16
+          ],
+          "where": "(x+9)*(x+9)+(z-10)*(z-10)<=36",
+          "block": "quark:blue_shingles"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -14,
+            17,
+            5
+          ],
+          "to": [
+            -4,
+            17,
+            15
+          ],
+          "where": "((x+9)*(x+9)+(z-10)*(z-10)-17)//13==0",
+          "block": "quark:blue_shingles"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -13,
+            18,
+            6
+          ],
+          "to": [
+            -5,
+            18,
+            14
+          ],
+          "where": "((x+9)*(x+9)+(z-10)*(z-10)-10)//11==0",
+          "block": "quark:light_blue_shingles"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -12,
+            19,
+            7
+          ],
+          "to": [
+            -6,
+            19,
+            13
+          ],
+          "where": "((x+9)*(x+9)+(z-10)*(z-10)-4)//9==0",
+          "block": "quark:light_blue_shingles"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -11,
+            20,
+            8
+          ],
+          "to": [
+            -7,
+            20,
+            12
+          ],
+          "where": "(x+9)*(x+9)+(z-10)*(z-10)<=6",
+          "block": "quark:light_blue_shingles"
+        }
+      ]
+    },
+    {
+      "id": "roofscape",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "roof",
+          "from": [
+            -13,
+            16,
+            -7
+          ],
+          "to": [
+            13,
+            16,
+            0
+          ],
+          "block": "quark:blue_shingles",
+          "style": "gable",
+          "overhang": 1,
+          "ridge_axis": "x",
+          "hollow": true
+        },
+        {
+          "mode": "roof",
+          "from": [
+            -13,
+            12,
+            1
+          ],
+          "to": [
+            -5,
+            12,
+            6
+          ],
+          "block": "quark:blue_shingles",
+          "style": "gable",
+          "overhang": 0,
+          "ridge_axis": "z",
+          "hollow": true
+        },
+        {
+          "mode": "roof",
+          "from": [
+            6,
+            16,
+            1
+          ],
+          "to": [
+            13,
+            16,
+            9
+          ],
+          "block": "quark:light_blue_shingles",
+          "style": "gable",
+          "overhang": 1,
+          "ridge_axis": "z",
+          "hollow": true
+        },
+        {
+          "mode": "roof",
+          "from": [
+            -5,
+            12,
+            8
+          ],
+          "to": [
+            6,
+            12,
+            14
+          ],
+          "block": "quark:blue_shingles",
+          "style": "hip",
+          "overhang": 0,
+          "ridge_axis": "x",
+          "hollow": true
+        },
+        {
+          "mode": "fill",
+          "from": [
+            4,
+            12,
+            12
+          ],
+          "to": [
+            4,
+            16,
+            12
+          ],
+          "block": "minecraft:bricks"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            3,
+            17,
+            12
+          ],
+          "to": [
+            5,
+            17,
+            12
+          ],
+          "block": "minecraft:brick_slab"
+        },
+        {
+          "mode": "curve",
+          "from": [
+            -4,
+            2,
+            -7
+          ],
+          "to": [
+            3,
+            2,
+            -7
+          ],
+          "control_a": [
+            -4,
+            8,
+            -7
+          ],
+          "control_b": [
+            3,
+            8,
+            -7
+          ],
+          "block": "minecraft:polished_andesite"
+        }
+      ]
+    },
+    {
+      "id": "portals",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "erase",
+          "from": [
+            -1,
+            2,
+            -7
+          ],
+          "to": [
+            0,
+            3,
+            -7
+          ]
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            2,
+            -7
+          ],
+          "to": [
+            -1,
+            2,
+            -7
+          ],
+          "block": "minecraft:spruce_door",
+          "properties": {
+            "facing": "north",
+            "half": "lower",
+            "hinge": "left",
+            "open": "false",
+            "powered": "false"
+          }
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            3,
+            -7
+          ],
+          "to": [
+            -1,
+            3,
+            -7
+          ],
+          "block": "minecraft:spruce_door",
+          "properties": {
+            "facing": "north",
+            "half": "upper",
+            "hinge": "left",
+            "open": "false",
+            "powered": "false"
+          }
+        },
+        {
+          "mode": "fill",
+          "from": [
+            0,
+            2,
+            -7
+          ],
+          "to": [
+            0,
+            2,
+            -7
+          ],
+          "block": "minecraft:spruce_door",
+          "properties": {
+            "facing": "north",
+            "half": "lower",
+            "hinge": "right",
+            "open": "false",
+            "powered": "false"
+          }
+        },
+        {
+          "mode": "fill",
+          "from": [
+            0,
+            3,
+            -7
+          ],
+          "to": [
+            0,
+            3,
+            -7
+          ],
+          "block": "minecraft:spruce_door",
+          "properties": {
+            "facing": "north",
+            "half": "upper",
+            "hinge": "right",
+            "open": "false",
+            "powered": "false"
+          }
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -1,
+            2,
+            0
+          ],
+          "to": [
+            1,
+            3,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -5,
+            2,
+            3
+          ],
+          "to": [
+            -5,
+            3,
+            4
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            6,
+            2,
+            3
+          ],
+          "to": [
+            6,
+            3,
+            4
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -1,
+            2,
+            8
+          ],
+          "to": [
+            1,
+            3,
+            8
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            2,
+            0
+          ],
+          "to": [
+            -8,
+            3,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            6,
+            0
+          ],
+          "to": [
+            -8,
+            7,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            10,
+            0
+          ],
+          "to": [
+            -8,
+            11,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            8,
+            2,
+            0
+          ],
+          "to": [
+            10,
+            3,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            8,
+            6,
+            0
+          ],
+          "to": [
+            10,
+            7,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            8,
+            10,
+            0
+          ],
+          "to": [
+            10,
+            11,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            8,
+            14,
+            0
+          ],
+          "to": [
+            10,
+            15,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            2,
+            5
+          ],
+          "to": [
+            -9,
+            3,
+            7
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            6,
+            5
+          ],
+          "to": [
+            -9,
+            7,
+            7
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            10,
+            5
+          ],
+          "to": [
+            -9,
+            11,
+            7
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -6,
+            2,
+            10
+          ],
+          "to": [
+            -4,
+            3,
+            11
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -6,
+            6,
+            10
+          ],
+          "to": [
+            -4,
+            7,
+            11
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -6,
+            10,
+            10
+          ],
+          "to": [
+            -4,
+            11,
+            11
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            5,
+            2,
+            8
+          ],
+          "to": [
+            6,
+            3,
+            8
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            5,
+            6,
+            8
+          ],
+          "to": [
+            6,
+            7,
+            8
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            5,
+            10,
+            8
+          ],
+          "to": [
+            6,
+            11,
+            8
+          ]
+        }
+      ]
+    },
+    {
+      "id": "court_gallery",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "field",
+          "from": [
+            -4,
+            4,
+            1
+          ],
+          "to": [
+            5,
+            8,
+            3
+          ],
+          "where": "y%4==0 and (x+4)%3==0",
+          "block": "minecraft:stripped_spruce_log",
+          "properties": {
+            "axis": "z"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            -4,
+            5,
+            1
+          ],
+          "to": [
+            5,
+            9,
+            3
+          ],
+          "where": "y%4==1",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -4,
+            6,
+            3
+          ],
+          "to": [
+            5,
+            10,
+            3
+          ],
+          "where": "y%4==2",
+          "block": "quark:polished_limestone"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -3,
+            6,
+            3
+          ],
+          "to": [
+            4,
+            10,
+            3
+          ],
+          "where": "y%4==2 and (x+4)%3!=0",
+          "block": "minecraft:glass"
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -1,
+            6,
+            0
+          ],
+          "to": [
+            1,
+            7,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -1,
+            10,
+            0
+          ],
+          "to": [
+            1,
+            11,
+            0
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -5,
+            6,
+            1
+          ],
+          "to": [
+            -5,
+            7,
+            2
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -5,
+            10,
+            1
+          ],
+          "to": [
+            -5,
+            11,
+            2
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            6,
+            6,
+            1
+          ],
+          "to": [
+            6,
+            7,
+            2
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            6,
+            10,
+            1
+          ],
+          "to": [
+            6,
+            11,
+            2
+          ]
+        }
+      ]
+    },
+    {
+      "id": "stairs",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            5,
+            -5
+          ],
+          "to": [
+            -8,
+            5,
+            -4
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -9,
+            9,
+            -3
+          ],
+          "to": [
+            -7,
+            9,
+            -2
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            13,
+            -5
+          ],
+          "to": [
+            -8,
+            13,
+            -4
+          ]
+        },
+        {
+          "mode": "field",
+          "from": [
+            -9,
+            2,
+            -5
+          ],
+          "to": [
+            -7,
+            12,
+            -4
+          ],
+          "where": "(y<=x+11 and y<=4) or (y>=10 and y<=x+19)",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -10,
+            6,
+            -3
+          ],
+          "to": [
+            -8,
+            8,
+            -2
+          ],
+          "where": "y<=-x-2",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -10,
+            2,
+            -5
+          ],
+          "to": [
+            -7,
+            13,
+            -4
+          ],
+          "where": "y==x+12 or y==x+20",
+          "block": "minecraft:spruce_stairs",
+          "properties": {
+            "facing": "east",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            -10,
+            6,
+            -3
+          ],
+          "to": [
+            -7,
+            9,
+            -2
+          ],
+          "where": "y==-x-1",
+          "block": "minecraft:spruce_stairs",
+          "properties": {
+            "facing": "west",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "erase",
+          "from": [
+            9,
+            5,
+            2
+          ],
+          "to": [
+            10,
+            5,
+            4
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            11,
+            9,
+            3
+          ],
+          "to": [
+            12,
+            9,
+            5
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            9,
+            13,
+            2
+          ],
+          "to": [
+            10,
+            13,
+            4
+          ]
+        },
+        {
+          "mode": "field",
+          "from": [
+            9,
+            2,
+            3
+          ],
+          "to": [
+            10,
+            12,
+            5
+          ],
+          "where": "(y<=z-1 and y<=4) or (y>=10 and y<=z+7)",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            11,
+            6,
+            2
+          ],
+          "to": [
+            12,
+            8,
+            4
+          ],
+          "where": "y<=10-z",
+          "block": "minecraft:spruce_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            9,
+            2,
+            2
+          ],
+          "to": [
+            10,
+            13,
+            5
+          ],
+          "where": "y==z or y==z+8",
+          "block": "minecraft:spruce_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            11,
+            6,
+            2
+          ],
+          "to": [
+            12,
+            9,
+            5
+          ],
+          "where": "y==11-z",
+          "block": "minecraft:spruce_stairs",
+          "properties": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            5,
+            8
+          ],
+          "to": [
+            -10,
+            5,
+            10
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -8,
+            9,
+            9
+          ],
+          "to": [
+            -8,
+            9,
+            11
+          ]
+        },
+        {
+          "mode": "erase",
+          "from": [
+            -10,
+            13,
+            8
+          ],
+          "to": [
+            -10,
+            13,
+            10
+          ]
+        },
+        {
+          "mode": "field",
+          "from": [
+            -10,
+            2,
+            9
+          ],
+          "to": [
+            -10,
+            12,
+            11
+          ],
+          "where": "(y<=z-7 and y<=4) or (y>=10 and y<=z+1)",
+          "block": "minecraft:dark_oak_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -8,
+            6,
+            8
+          ],
+          "to": [
+            -8,
+            8,
+            10
+          ],
+          "where": "y<=16-z",
+          "block": "minecraft:dark_oak_planks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -10,
+            2,
+            8
+          ],
+          "to": [
+            -10,
+            13,
+            11
+          ],
+          "where": "y==z-6 or y==z+2",
+          "block": "minecraft:dark_oak_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            -8,
+            6,
+            8
+          ],
+          "to": [
+            -8,
+            9,
+            11
+          ],
+          "where": "y==17-z",
+          "block": "minecraft:dark_oak_stairs",
+          "properties": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "erase",
+          "from": [
+            2,
+            1,
+            12
+          ],
+          "to": [
+            3,
+            1,
+            13
+          ]
+        },
+        {
+          "mode": "field",
+          "from": [
+            2,
+            -1,
+            11
+          ],
+          "to": [
+            3,
+            0,
+            12
+          ],
+          "where": "y<=11-z",
+          "block": "minecraft:stone_bricks"
+        },
+        {
+          "mode": "field",
+          "from": [
+            2,
+            -1,
+            11
+          ],
+          "to": [
+            3,
+            1,
+            13
+          ],
+          "where": "y==12-z",
+          "block": "minecraft:stone_brick_stairs",
+          "properties": {
+            "facing": "north",
+            "half": "bottom"
+          }
+        }
+      ]
+    },
+    {
+      "id": "rooms",
+      "role": "structure",
+      "modules": [
+        {
+          "mode": "field",
+          "from": [
+            -12,
+            2,
+            -6
+          ],
+          "to": [
+            -12,
+            15,
+            -1
+          ],
+          "where": "(y-2)%4<2",
+          "block": "quark:spruce_bookshelf"
+        },
+        {
+          "mode": "field",
+          "from": [
+            -12,
+            2,
+            1
+          ],
+          "to": [
+            -12,
+            11,
+            6
+          ],
+          "where": "(y-2)%4<2 and z!=3",
+          "block": "quark:dark_oak_bookshelf"
+        },
+        {
+          "mode": "field",
+          "from": [
+            1,
+            2,
+            -6
+          ],
+          "to": [
+            4,
+            15,
+            -6
+          ],
+          "where": "(y-2)%4<2",
+          "block": "quark:spruce_bookshelf"
+        },
+        {
+          "mode": "field",
+          "from": [
+            7,
+            2,
+            -6
+          ],
+          "to": [
+            10,
+            15,
+            -6
+          ],
+          "where": "(y-2)%4<2",
+          "block": "quark:spruce_bookshelf"
+        },
+        {
+          "mode": "field",
+          "from": [
+            3,
+            2,
+            -3
+          ],
+          "to": [
+            8,
+            14,
+            -3
+          ],
+          "where": "y%4==2 and x%2==1",
+          "block": "handcrafted:spruce_table"
+        },
+        {
+          "mode": "field",
+          "from": [
+            3,
+            2,
+            -4
+          ],
+          "to": [
+            8,
+            14,
+            -4
+          ],
+          "where": "y%4==2 and x%2==1",
+          "block": "handcrafted:spruce_chair",
+          "properties": {
+            "facing": "south"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            3,
+            2,
+            -2
+          ],
+          "to": [
+            8,
+            14,
+            -2
+          ],
+          "where": "y%4==2 and x%2==0",
+          "block": "handcrafted:spruce_chair",
+          "properties": {
+            "facing": "north"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            7,
+            2,
+            2
+          ],
+          "to": [
+            7,
+            14,
+            7
+          ],
+          "where": "y%4==2 and z!=3 and z!=4 and (y==2 or y==14 or z!=2)",
+          "block": "minecraft:spruce_stairs",
+          "properties": {
+            "facing": "west",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            -3,
+            2,
+            13
+          ],
+          "to": [
+            0,
+            10,
+            13
+          ],
+          "where": "y%4==2 and (x==-3 or x==0)",
+          "block": "handcrafted:dark_oak_table"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -1,
+            -1,
+            10
+          ],
+          "to": [
+            -1,
+            -1,
+            10
+          ],
+          "block": "handcrafted:oak_table"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -2,
+            -1,
+            12
+          ],
+          "to": [
+            0,
+            -1,
+            12
+          ],
+          "block": "minecraft:dark_oak_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "field",
+          "from": [
+            -9,
+            2,
+            13
+          ],
+          "to": [
+            -7,
+            14,
+            13
+          ],
+          "where": "y%4==2",
+          "block": "minecraft:dark_oak_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        },
+        {
+          "mode": "curve",
+          "from": [
+            -3,
+            2,
+            2
+          ],
+          "to": [
+            -3,
+            2,
+            6
+          ],
+          "control_a": [
+            -5,
+            2,
+            3
+          ],
+          "control_b": [
+            -5,
+            2,
+            5
+          ],
+          "block": "minecraft:stone_brick_slab",
+          "properties": {
+            "type": "bottom"
+          }
+        },
+        {
+          "mode": "curve",
+          "from": [
+            4,
+            2,
+            2
+          ],
+          "to": [
+            4,
+            2,
+            6
+          ],
+          "control_a": [
+            5,
+            2,
+            3
+          ],
+          "control_b": [
+            5,
+            2,
+            5
+          ],
+          "block": "minecraft:stone_brick_slab",
+          "properties": {
+            "type": "bottom"
+          }
+        },
+        {
+          "mode": "fill",
+          "from": [
+            2,
+            2,
+            4
+          ],
+          "to": [
+            2,
+            2,
+            4
+          ],
+          "block": "minecraft:lantern"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            -2,
+            2,
+            4
+          ],
+          "to": [
+            -2,
+            2,
+            4
+          ],
+          "block": "minecraft:lantern"
+        },
+        {
+          "mode": "fill",
+          "from": [
+            1,
+            -1,
+            12
+          ],
+          "to": [
+            1,
+            -1,
+            12
+          ],
+          "block": "minecraft:lantern"
+        }
+      ]
+    },
+    {
+      "id": "entry_stair_grade",
+      "role": "foundation",
+      "modules": [
+        {
+          "mode": "field",
+          "from": [
+            -1,
+            -1,
+            -10
+          ],
+          "to": [
+            0,
+            1,
+            -8
+          ],
+          "where": "y==z+9",
+          "block": "minecraft:stone_brick_stairs",
+          "properties": {
+            "facing": "south",
+            "half": "bottom"
+          }
+        }
+      ]
+    }
+  ],
+  "footprint": {
+    "from": [
+      -14,
+      1,
+      -7
+    ],
+    "to": [
+      13,
+      1,
+      15
+    ]
+  },
+  "excavation": [
+    {
+      "from": [
+        0,
+        -1,
+        -11
+      ],
+      "to": [
+        0,
+        -1,
+        -11
+      ]
+    },
+    {
+      "from": [
+        -1,
+        -2,
+        -9
+      ],
+      "to": [
+        0,
+        -2,
+        -9
+      ]
+    },
+    {
+      "from": [
+        -1,
+        1,
+        -6
+      ],
+      "to": [
+        -1,
+        1,
+        -6
+      ]
+    },
+    {
+      "from": [
+        1,
+        1,
+        -5
+      ],
+      "to": [
+        3,
+        1,
+        -5
+      ]
+    },
+    {
+      "from": [
+        -2,
+        1,
+        -4
+      ],
+      "to": [
+        2,
+        1,
+        -4
+      ]
+    },
+    {
+      "from": [
+        -2,
+        1,
+        -3
+      ],
+      "to": [
+        -2,
+        2,
+        -3
+      ]
+    },
+    {
+      "from": [
+        1,
+        1,
+        -8
+      ],
+      "to": [
+        1,
+        1,
+        -8
+      ]
+    },
+    {
+      "from": [
+        -2,
+        1,
+        0
+      ],
+      "to": [
+        -1,
+        2,
+        0
+      ]
+    },
+    {
+      "from": [
+        -4,
+        1,
+        -2
+      ],
+      "to": [
+        -4,
+        1,
+        -2
+      ]
+    },
+    {
+      "from": [
+        -2,
+        1,
+        -2
+      ],
+      "to": [
+        -1,
+        1,
+        -2
+      ]
+    },
+    {
+      "from": [
+        0,
+        1,
+        -1
+      ],
+      "to": [
+        0,
+        1,
+        -1
+      ]
+    },
+    {
+      "from": [
+        -3,
+        1,
+        -1
+      ],
+      "to": [
+        -3,
+        1,
+        -1
+      ]
+    },
+    {
+      "from": [
+        -1,
+        1,
+        1
+      ],
+      "to": [
+        -1,
+        1,
+        1
+      ]
+    },
+    {
+      "from": [
+        -10,
+        1,
+        2
+      ],
+      "to": [
+        -10,
+        1,
+        3
+      ]
+    },
+    {
+      "from": [
+        -11,
+        1,
+        3
+      ],
+      "to": [
+        -11,
+        1,
+        3
+      ]
+    },
+    {
+      "from": [
+        -2,
+        1,
+        3
+      ],
+      "to": [
+        -1,
+        1,
+        3
+      ]
+    },
+    {
+      "from": [
+        -5,
+        -4,
+        -7
+      ],
+      "to": [
+        -5,
+        -4,
+        -7
+      ]
+    },
+    {
+      "from": [
+        -9,
+        -4,
+        -7
+      ],
+      "to": [
+        -9,
+        -4,
+        -7
+      ]
+    },
+    {
+      "from": [
+        -5,
+        -3,
+        -4
+      ],
+      "to": [
+        -5,
+        -3,
+        -4
+      ]
+    },
+    {
+      "from": [
+        -1,
+        0,
+        -4
+      ],
+      "to": [
+        -1,
+        0,
+        -4
+      ]
+    },
+    {
+      "from": [
+        3,
+        0,
+        -4
+      ],
+      "to": [
+        3,
+        0,
+        -4
+      ]
+    },
+    {
+      "from": [
+        7,
+        -1,
+        -4
+      ],
+      "to": [
+        7,
+        -1,
+        -4
+      ]
+    },
+    {
+      "from": [
+        11,
+        -2,
+        -4
+      ],
+      "to": [
+        11,
+        -2,
+        -4
+      ]
+    },
+    {
+      "from": [
+        13,
+        -3,
+        -4
+      ],
+      "to": [
+        13,
+        -3,
+        -4
+      ]
+    },
+    {
+      "from": [
+        -9,
+        -1,
+        0
+      ],
+      "to": [
+        -9,
+        0,
+        0
+      ]
+    },
+    {
+      "from": [
+        3,
+        0,
+        0
+      ],
+      "to": [
+        3,
+        0,
+        0
+      ]
+    },
+    {
+      "from": [
+        11,
+        -2,
+        0
+      ],
+      "to": [
+        11,
+        -2,
+        0
+      ]
+    },
+    {
+      "from": [
+        13,
+        -2,
+        0
+      ],
+      "to": [
+        13,
+        -2,
+        0
+      ]
+    },
+    {
+      "from": [
+        -9,
+        0,
+        3
+      ],
+      "to": [
+        -9,
+        0,
+        3
+      ]
+    },
+    {
+      "from": [
+        -5,
+        -2,
+        3
+      ],
+      "to": [
+        -5,
+        -2,
+        3
+      ]
+    },
+    {
+      "from": [
+        6,
+        -1,
+        3
+      ],
+      "to": [
+        6,
+        -1,
+        3
+      ]
+    },
+    {
+      "from": [
+        -13,
+        -2,
+        6
+      ],
+      "to": [
+        -13,
+        -2,
+        6
+      ]
+    },
+    {
+      "from": [
+        -5,
+        -3,
+        6
+      ],
+      "to": [
+        -5,
+        -3,
+        6
+      ]
+    },
+    {
+      "from": [
+        6,
+        -3,
+        8
+      ],
+      "to": [
+        6,
+        -3,
+        8
+      ]
+    },
+    {
+      "from": [
+        -13,
+        -4,
+        13
+      ],
+      "to": [
+        -13,
+        -4,
+        13
+      ]
+    },
+    {
+      "from": [
+        -9,
+        -4,
+        13
+      ],
+      "to": [
+        -9,
+        -4,
+        13
+      ]
+    },
+    {
+      "from": [
+        -5,
+        -5,
+        13
+      ],
+      "to": [
+        -5,
+        -5,
+        13
+      ]
+    },
+    {
+      "from": [
+        -4,
+        -4,
+        9
+      ],
+      "to": [
+        -4,
+        -4,
+        9
+      ]
+    },
+    {
+      "from": [
+        -4,
+        -1,
+        4
+      ],
+      "to": [
+        -4,
+        -1,
+        4
+      ]
+    },
+    {
+      "from": [
+        5,
+        -2,
+        8
+      ],
+      "to": [
+        5,
+        -2,
+        8
+      ]
+    },
+    {
+      "from": [
+        4,
+        -2,
+        8
+      ],
+      "to": [
+        4,
+        -2,
+        8
+      ]
+    },
+    {
+      "from": [
+        -9,
+        -5,
+        15
+      ],
+      "to": [
+        -9,
+        -5,
+        15
+      ]
+    },
+    {
+      "from": [
+        13,
+        -4,
+        -7
+      ],
+      "to": [
+        13,
+        -4,
+        -7
+      ]
+    },
+    {
+      "from": [
+        7,
+        -2,
+        -7
+      ],
+      "to": [
+        7,
+        -2,
+        -7
+      ]
+    },
+    {
+      "from": [
+        3,
+        -1,
+        -7
+      ],
+      "to": [
+        3,
+        0,
+        -7
+      ]
+    },
+    {
+      "from": [
+        -1,
+        -1,
+        -7
+      ],
+      "to": [
+        -1,
+        -1,
+        -7
+      ]
+    },
+    {
+      "from": [
+        -13,
+        -1,
+        -4
+      ],
+      "to": [
+        -13,
+        0,
+        -4
+      ]
+    }
+  ],
+  "landings": [
+    [
+      0,
+      -1,
+      -11
+    ],
+    [
+      0,
+      2,
+      -5
+    ],
+    [
+      -6,
+      6,
+      -4
+    ]
+  ]
+}

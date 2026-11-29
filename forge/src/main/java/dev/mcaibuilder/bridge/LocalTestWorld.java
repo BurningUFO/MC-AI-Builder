@@ -46,6 +46,7 @@ final class LocalTestWorld {
     private static final String WORLD_FOLDER = "m1-construction";
     private static boolean opened;
     private static boolean leavingWorld;
+    private static boolean fixAttempted;
 
     private static boolean enabled() {
         return Boolean.getBoolean("mcaibuilder.localTest")
@@ -62,6 +63,24 @@ final class LocalTestWorld {
         boolean copy = CopyProfile.requested() && Files.isRegularFile(root.resolve(CopyProfile.MARKER));
         if (!copy && !enabled()) {
             return;
+        }
+        // The synthetic-copy harness may explicitly accept BCLib's backup-and-fix
+        // dialog. Never act on ordinary player worlds or on other screens.
+        Path confirmFix = root.resolve(".mcaibuilder-test-confirm-fix");
+        if (!fixAttempted && copy && CopyProfile.fixture(root) && Files.isRegularFile(confirmFix)
+                && client.screen != null && client.screen.getClass().getName()
+                .equals("org.betterx.bclib.client.gui.screens.ConfirmFixScreen")) {
+            fixAttempted = true;
+            try {
+                // This specific BCLib screen calls listener.proceed(backup, fix).
+                var listener = client.screen.getClass().getDeclaredField("listener");
+                listener.setAccessible(true);
+                var proceed = listener.getType().getMethod("proceed", boolean.class, boolean.class);
+                proceed.invoke(listener.get(client.screen), true, true);
+                Files.delete(confirmFix);
+            } catch (IOException | ReflectiveOperationException error) {
+                ForgeBridge.LOGGER.warn("Could not acknowledge isolated data-fix confirmation", error);
+            }
         }
         if (!leavingWorld && (Boolean.getBoolean("mcaibuilder.managed")
                 || client.level != null && Boolean.getBoolean("mcaibuilder.smoke"))) {

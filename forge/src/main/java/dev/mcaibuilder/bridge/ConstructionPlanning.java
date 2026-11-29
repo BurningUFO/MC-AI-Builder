@@ -7,6 +7,7 @@ import net.minecraft.core.BlockPos;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -51,7 +52,7 @@ final class ConstructionPlanning {
     private final Set<BlockPos> stances = new LinkedHashSet<>();
 
     JsonObject claim(ConstructionJob job, UUID owner, long tick, boolean manual, Set<String> recovery,
-                     Predicate<WorkStep> ready, boolean brain, boolean cleanupOnly) {
+                     Predicate<WorkStep> ready, boolean brain, boolean cleanupOnly, BlockPos workerPosition) {
         if (active != null || action != null || brain != waiting()) {
             return new JsonObject();
         }
@@ -69,7 +70,8 @@ final class ConstructionPlanning {
         int first = Math.min(job.steps.size(), job.cursor + (paused || brain ? 0 : IN_FLIGHT_BUFFER));
         int end = first;
         Map<BlockPos, List<WorkStep>> cells = new LinkedHashMap<>();
-        while (!cleanupOnly && end < job.steps.size() && end - first < LOOKAHEAD) {
+        int lookahead = paused && job.plan.terrain() != null ? TERRAIN_GROUP_LIMIT : LOOKAHEAD;
+        while (!cleanupOnly && end < job.steps.size() && end - first < lookahead) {
             WorkStep step = job.steps.get(end);
             if (!movable(step) || step.pos().getY() != job.steps.get(first).pos().getY()) {
                 break;
@@ -100,7 +102,18 @@ final class ConstructionPlanning {
         }
         if (brain || (paused || cells.size() > 1) && !tried.contains("prioritize") && tried.size() < 3) {
             int offset = groups.size();
-            cells.values().stream().limit(8).forEach(steps -> groups.put("g" + (groups.size() + 1 - offset), List.copyOf(steps)));
+            var candidates = cells.values().stream();
+            if (paused && job.plan.terrain() != null && workerPosition != null) {
+                candidates = candidates.sorted(Comparator.comparingDouble(steps -> steps.stream()
+                        .mapToDouble(step -> step.pos().distSqr(workerPosition)).min().orElse(Double.MAX_VALUE)));
+            }
+            candidates.limit(8).forEach(steps -> {
+                var ordered = steps.stream();
+                if (paused && job.plan.terrain() != null && workerPosition != null) {
+                    ordered = ordered.sorted(Comparator.comparingDouble(step -> step.pos().distSqr(workerPosition)));
+                }
+                groups.put("g" + (groups.size() + 1 - offset), ordered.toList());
+            });
         }
         if (!brain && !paused && !manual && groups.isEmpty()) {
             return new JsonObject();

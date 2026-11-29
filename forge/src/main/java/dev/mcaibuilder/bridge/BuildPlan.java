@@ -33,7 +33,6 @@ import java.util.UUID;
 record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotation rotation, String modelHash,
                  List<Target> targets, Map<BlockPos, Target> byPosition, BuildSite.Box worldBounds, boolean lighting,
                  boolean localized, String sourceProject, TerrainDesign terrain) {
-    static final int MAX_ACTIONS = 4096;
     static final List<String> WOOD_FAMILIES = List.of("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry");
     static final boolean LEGACY_EXECUTION = "1".equals(System.getenv("MC_AI_BUILDER_LEGACY_EXECUTOR"));
     private static final String QUARK_STAIR = "quark:red_shingles_stairs";
@@ -259,13 +258,13 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
         }
         String project = data.has("source_project") ? ProjectBlocks.name(Wire.string(data.get("source_project"), "source_project")) : null;
         boolean terrainDesign = data.has("terrain");
-        if (terrainDesign && (project != null || !buildingId.startsWith("voxel_"))) {
-            throw Wire.invalid("Terrain changes belong to an original voxel design");
+        if (terrainDesign && !buildingId.startsWith("voxel_") && project == null) {
+            throw Wire.invalid("Terrain changes require an original design or a project");
         }
         BuildSite.Box declared = BuildSite.Box.read(data.get("local_bounds"), "local_bounds");
         JsonArray actions = Wire.array(data.get("actions"), "actions");
-        if (actions.isEmpty() || actions.size() > MAX_ACTIONS) {
-            throw Wire.invalid("Expected 1–" + MAX_ACTIONS + " actions");
+        if (actions.isEmpty()) {
+            throw Wire.invalid("Expected at least one action");
         }
 
         List<Target> targets = new ArrayList<>(actions.size());

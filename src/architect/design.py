@@ -5,8 +5,10 @@ from itertools import product
 from math import prod
 
 from src.architect.grammar import LIGHTING, generate_framing, generate_roof, illuminate
+from src.architect.geometry_expression import predicate
 from src.core.building import Building
-from src.construction.plan import MAX_ACTIONS, VANILLA_BLOCKS
+from src.core.curves import cubic_cells
+from src.construction.plan import VANILLA_BLOCKS
 
 CHIPPED_WOOD = "chipped:stacked_spruce_planks"
 QUARK_ROOF = "quark:red_shingles"
@@ -179,7 +181,8 @@ class Cottage:
 
 
 MAX_MODULES = 96
-MODULE_MODES = ("fill", "shell", "erase", "roof", "framing")
+MAX_MODULE_VOLUME = 16_384  # Bound one expansion; the complete building is not limited by this.
+MODULE_MODES = ("fill", "shell", "erase", "roof", "framing", "curve", "field")
 
 
 @dataclass(frozen=True)
@@ -224,7 +227,7 @@ class VoxelDesign:
         materials = VANILLA_BLOCKS | set(available_mod_blocks)
         for index, raw in enumerate(self.modules):
             module = {key: value for key, value in raw.items() if value is not None} if isinstance(raw, dict) else {}
-            if set(module) - {"mode", "from", "to", "block", "properties", "style", "overhang", "ridge_axis", "spacing", "hollow"}:
+            if set(module) - {"mode", "from", "to", "block", "properties", "style", "overhang", "ridge_axis", "spacing", "hollow", "control_a", "control_b", "where"}:
                 raise DesignError("体素模块需要模式、起止位置和方块。")
             mode = module.get("mode")
             start, end = module.get("from"), module.get("to")
@@ -235,13 +238,48 @@ class VoxelDesign:
                 raise DesignError("模块需要有效模式和三维整数局部坐标。")
             low, high = tuple(map(min, start, end)), tuple(map(max, start, end))
             span = tuple(b - a + 1 for a, b in zip(low, high))
-            if prod(span) > MAX_ACTIONS * 4:
-                raise DesignError("请缩小单个填充区域。")
+            if prod(span) > MAX_MODULE_VOLUME:
+                raise DesignError("单次几何展开区域过大，请分成多个局部操作。")
             block = module.get("block")
             properties = module.get("properties") or {}
             if mode != "erase" and (not isinstance(block, str) or block not in materials or not isinstance(properties, dict)):
                 raise DesignError(f"当前实例没有提供这个模块使用的材料或状态 {block}。")
-            if mode in ("roof", "framing"):
+            if mode == "curve":
+                points = (start, module.get("control_a"), module.get("control_b"), end)
+                if any(not isinstance(point, (list, tuple)) or len(point) != 3
+                       or any(type(axis) is not int or abs(axis) > 128 for axis in point) for point in points):
+                    raise DesignError("曲线需要四个有效的三维整数控制点。")
+                fixed = next((axis for axis in range(3) if len({point[axis] for point in points}) == 1), None)
+                if fixed is None:
+                    raise DesignError("曲线控制点必须位于同一坐标平面。")
+                axes = [axis for axis in range(3) if axis != fixed]
+                projected = [tuple(point[axis] for axis in axes) for point in points]
+                properties = self.block_properties(block, properties)
+                if isinstance(available_mod_blocks, dict) and block in available_mod_blocks:
+                    properties = {**available_mod_blocks[block].get("properties", {}), **properties}
+                for uv in cubic_cells(*projected):
+                    point = [0, 0, 0]
+                    point[fixed] = start[fixed]
+                    for axis, value in zip(axes, uv, strict=True):
+                        point[axis] = value
+                    point = tuple(point)
+                    model.place(point, block, **properties)
+                    if ownership is not None:
+                        ownership[point] = index
+            elif mode == "field":
+                try:
+                    matches = predicate(module.get("where"))
+                    properties = self.block_properties(block, properties)
+                    if isinstance(available_mod_blocks, dict) and block in available_mod_blocks:
+                        properties = {**available_mod_blocks[block].get("properties", {}), **properties}
+                    for point in product(*(range(a, b + 1) for a, b in zip(low, high))):
+                        if matches(point):
+                            model.place(point, block, **properties)
+                            if ownership is not None:
+                                ownership[point] = index
+                except ValueError as error:
+                    raise DesignError(str(error)) from error
+            elif mode in ("roof", "framing"):
                 try:
                     if mode == "roof":
                         pieces = self.generate_roof(module.get("style"), (low, high), module.get("overhang", 1),
@@ -270,11 +308,9 @@ class VoxelDesign:
                         continue
                     if ownership is not None:
                         ownership[point] = index
-            if len(model.blocks) > MAX_ACTIONS * 2:
-                raise DesignError("模块展开过大，请缩小占地或减少实体填充。")
         illuminate(model, self.lighting)
-        if not 1 <= len(model.blocks) <= MAX_ACTIONS:
-            raise DesignError(f"施工设计需要 1–{MAX_ACTIONS} 个实体方块。")
+        if not model.blocks:
+            raise DesignError("施工设计需要至少一个实体方块。")
         return model
 
     @staticmethod
@@ -321,8 +357,6 @@ def voxel_footings(model, sites, origin, rotation, prior=None):
         if (x, 0, z) in model.blocks and (x, y, z) not in model.blocks:
             model.place((x, y, z), "minecraft:dirt")
             added.append((x, y, z))
-    if len(model.blocks) > MAX_ACTIONS:
-        raise DesignError("补齐地基后方块总数超过施工计划上限，请缩小建筑占地。")
     return added
 
 

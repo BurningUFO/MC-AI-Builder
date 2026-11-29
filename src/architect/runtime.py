@@ -11,7 +11,7 @@ import re
 from queue import Empty, Full, Queue
 import sqlite3
 import subprocess
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, perf_counter_ns, sleep
 from uuid import NAMESPACE_URL, UUID, uuid5
 from zipfile import BadZipFile
@@ -19,7 +19,7 @@ from zipfile import BadZipFile
 from src.__main__ import render_project
 from src.architect.design import DESIGNS, ROTATION, DesignError, fitted_origin, placement, voxel_footings
 from src.architect.diagnostics import diagnose
-from src.architect.providers import DESIGN, FixtureProvider, ModelError
+from src.architect.providers import DESIGN, FixtureProvider, ModelCancelled, ModelError
 from src.assets.projects import ProjectError
 from src.construction.client import BridgeClient, BridgeError
 from src.construction.plan import make_plan
@@ -72,7 +72,7 @@ class ArchitectClient(BridgeClient):
             body["plan"] = plan
         if design_review is not None:
             body["design_review"] = design_review
-        return self._call("architect/stage", body)
+        return self._call("architect/stage", body, timeout=max(self.timeout, 60))
 
     def answer(self, request_id, message, *, review=False, control=None, visual=False, material_lines=()):
         body = {"request_id": request_id, "message": message}
@@ -443,10 +443,13 @@ class Runtime:
                 context["gaze"] = {**context["gaze"], "position": relative(context["gaze"]["position"])}
         return context
 
-    def handle(self, request, queued=None):
+    def handle(self, request, queued=None, cancelled=None):
         job = request.get("job", {})
-        with self.trace.bind(request_id=request["request_id"], job_id=job.get("job_id"),
-                             building_version=job.get("building_version")):
+        with ExitStack() as stack:
+            stack.enter_context(self.trace.bind(request_id=request["request_id"], job_id=job.get("job_id"),
+                                                building_version=job.get("building_version")))
+            if cancelled is not None and hasattr(self.provider, "bind_cancel"):
+                stack.enter_context(self.provider.bind_cancel(cancelled))
             if queued is not None:
                 self.trace.emit("runtime_queue", duration_ms=(perf_counter_ns() - queued) / 1e6,
                                 bridge_queue_ms=request.get("bridge_queue_ms"))
@@ -514,6 +517,8 @@ class Runtime:
             self.client.answer(request_id, safe_message(str(error), self.redactions))
             action = "design_error"
             self.record_diagnostic(action)
+        except ModelCancelled:
+            return
         except ModelError as error:
             action = planning.error_code(error)
             self.client.answer(request_id, self.record_diagnostic(action).recovery)
@@ -530,6 +535,8 @@ class Runtime:
             intent = planning.decide(self, self.language_context(request, message), request=request)
             if intent["action"] in {"get_material_status", "chat", "clarify"}:
                 opening = safe_message(intent.get("message", ""), self.redactions)
+        except ModelCancelled:
+            raise
         except ModelError as error:
             opening = self.record_diagnostic(planning.error_code(error)).recovery
         reply = safe_message(" ".join(filter(None, (opening, describe_supply(supply)))), self.redactions)
@@ -841,6 +848,8 @@ class Runtime:
         return reply
 
     def run(self, should_stop=lambda: False):
+        if hasattr(self.provider, "should_stop"):
+            self.provider.should_stop = should_stop
         self.trace.start()
         try:
             self._poll(should_stop)
@@ -858,7 +867,7 @@ class Runtime:
             planner_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="architect-plan")) \
                 if self.parallel_planning else None
             while not should_stop():
-                for request_id, future in list(pending.items()):
+                for request_id, (future, _) in list(pending.items()):
                     if not future.done():
                         continue
                     del pending[request_id]
@@ -891,9 +900,13 @@ class Runtime:
                         planner_task = planner_pool.submit(planning.run_once, self)
                         next_planner_poll = monotonic() + 1.25
                 live = {request["request_id"] for request in requests}
+                for request_id, (_, cancelled) in pending.items():
+                    if request_id not in live:
+                        cancelled.set()
                 failures = {key: value for key, value in failures.items() if key in live and value > monotonic()}
                 for request in requests:
                     request_id = request["request_id"]
                     if len(pending) < 2 and request_id not in pending and request_id not in failures:
-                        pending[request_id] = pool.submit(self.handle, request, perf_counter_ns())
+                        cancelled = Event()
+                        pending[request_id] = (pool.submit(self.handle, request, perf_counter_ns(), cancelled.is_set), cancelled)
                 sleep(0.2)

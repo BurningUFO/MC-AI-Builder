@@ -42,6 +42,10 @@ class ModelTimeout(ModelError):
     pass
 
 
+class ModelCancelled(ModelError):
+    pass
+
+
 class InvalidOutput(ModelError):
     pass
 
@@ -135,7 +139,7 @@ and optional properties. Apply modules in order. A shell creates the six faces o
 erase to cut doors and openings after the wall modules. Floors, perimeter walls, log pillars,
 windows, roof bands, porches and chimneys are independent modules. Example foundation module:
 {{"mode":"fill","from":[-3,0,-3],"to":[3,0,3],"block":"minecraft:stone_bricks"}}.
-Local north is negative Z. Keep upper blocks connected to supports. Build at most 4096 placed blocks
+Local north is negative Z. Keep upper blocks connected to supports. Build within the approved site
 and 96 modules. Use vanilla materials below and only modded materials advertised in available_mod_blocks.
 Stairs may set facing and half, slabs may set type, logs may set axis. Other properties can be omitted.
 Vanilla palette: {", ".join(sorted(VANILLA_BLOCKS))}.

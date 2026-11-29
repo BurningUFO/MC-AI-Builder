@@ -29,8 +29,8 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
             throw Wire.conflict("survey_requires_copy", "地形设计需要获准的世界副本。");
         }
         BuildSite.Box local = BuildSite.Box.read(data.get("footprint"), "terrain footprint");
-        if (local.min().getY() != local.max().getY() || local.volume() > 1024) {
-            throw Wire.invalid("Expected one horizontal footprint of at most 1024 columns");
+        if (local.min().getY() != local.max().getY()) {
+            throw Wire.invalid("Expected one horizontal footprint");
         }
         BlockPos a = origin.offset(local.min().rotate(rotation));
         BlockPos b = origin.offset(local.max().rotate(rotation));
@@ -41,11 +41,11 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
                 || targets.keySet().stream().anyMatch(pos -> !surveyed.contains(pos))) {
             throw Wire.conflict("terrain_outside_survey", "占地、基础及屋顶都需要位于已勘察范围内。");
         }
-        Set<BlockPos> foundation = Set.copyOf(positions(data, "foundation", BuildPlan.MAX_ACTIONS, origin, rotation));
+        Set<BlockPos> foundation = Set.copyOf(positions(data, "foundation", targets.size(), origin, rotation));
         if (!targets.keySet().containsAll(foundation)) {
             throw Wire.invalid("Permanent foundation cells must be part of the blueprint");
         }
-        Set<BlockPos> excavation = Set.copyOf(positions(data, "excavation", 4096, origin, rotation));
+        Set<BlockPos> excavation = Set.copyOf(positions(data, "excavation", surveyed.volume(), origin, rotation));
         if (excavation.stream().anyMatch(pos -> !surveyed.contains(pos) || !site.canBuildAt(pos))) {
             throw Wire.conflict("terrain_outside_survey", "开挖位置必须在已勘察且获准施工的范围内。");
         }
@@ -56,7 +56,7 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
         return new TerrainDesign(footprint, foundation, excavation, landings);
     }
 
-    private static List<BlockPos> positions(JsonObject data, String field, int limit, BlockPos origin, Rotation rotation) {
+    private static List<BlockPos> positions(JsonObject data, String field, long limit, BlockPos origin, Rotation rotation) {
         JsonArray rows = Wire.array(data.get(field), "terrain." + field);
         if (rows.size() > limit) {
             throw Wire.invalid("Too many terrain " + field + " positions");

@@ -25,14 +25,14 @@ class BridgeClient:
         if not isinstance(self.token, str) or not re.fullmatch(r"[0-9a-f]{64}", self.token):
             raise ValueError("Invalid bridge token.")
 
-    def _call(self, endpoint: str, body: dict | None = None) -> dict:
+    def _call(self, endpoint: str, body: dict | None = None, *, timeout: float | None = None) -> dict:
         headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
         method = "POST" if data is not None else "GET"
-        with closing(HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)) as connection:
+        with closing(HTTPConnection("127.0.0.1", self.port, timeout=self.timeout if timeout is None else timeout)) as connection:
             connection.request(method, f"/{endpoint}", body=data, headers=headers)
             with connection.getresponse() as response:
                 result = json.load(response)

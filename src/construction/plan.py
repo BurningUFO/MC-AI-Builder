@@ -11,7 +11,6 @@ from src.core.building import Building, Position, write_json
 
 SCHEMA_VERSION = 1
 WOOD_FAMILIES = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry")
-MAX_ACTIONS = 4096
 VANILLA_BLOCKS = frozenset(f"minecraft:{name}" for name in (
     "stone", "cobblestone", "stone_bricks", "oak_planks", "spruce_planks", "dark_oak_planks",
     "dirt", "sandstone", "smooth_sandstone", "deepslate_bricks", "bricks", "mossy_cobblestone",
@@ -48,8 +47,8 @@ def make_plan(
         raise ValueError("Rotation must be 0, 90, 180 or 270 degrees clockwise.")
     if (building.minecraft_version, building.data_version) != ("1.20.1", 3465):
         raise ValueError("The M1 backend expects Minecraft 1.20.1 data (3465).")
-    if not 1 <= len(building.blocks) <= MAX_ACTIONS:
-        raise ValueError(f"A construction plan needs 1–{MAX_ACTIONS} target blocks.")
+    if not building.blocks:
+        raise ValueError("A construction plan needs at least one target block.")
 
     minimum, maximum = building.bounds()
     actions = []

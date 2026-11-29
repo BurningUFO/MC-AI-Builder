@@ -21,7 +21,6 @@ import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 
 final class BridgeHttp implements AutoCloseable {
-    private static final int MAX_BODY = 1024 * 1024;
     private final HttpServer listener;
     private final ExecutorService io;
     private final MinecraftServer game;
@@ -234,9 +233,13 @@ final class BridgeHttp implements AutoCloseable {
         if (contentType == null || !contentType.split(";", 2)[0].strip().equalsIgnoreCase("application/json")) {
             throw new Wire.Problem(415, "invalid_content_type", "Expected application/json");
         }
-        byte[] body = exchange.getRequestBody().readNBytes(MAX_BODY + 1);
-        if (body.length > MAX_BODY) {
-            throw new Wire.Problem(413, "plan_too_large", "JSON body exceeds 256 KiB");
+        // Parsing a plan produces several in-memory representations. Reserve heap for the
+        // game and those copies instead of imposing a fixed building-size limit.
+        int maxBody = (int) Math.min(Integer.MAX_VALUE - 1L, Runtime.getRuntime().maxMemory() / 32L);
+        byte[] body = exchange.getRequestBody().readNBytes(maxBody + 1);
+        if (body.length > maxBody) {
+            throw new Wire.Problem(413, "plan_too_large", "JSON body exceeds the current server memory budget ("
+                    + maxBody + " bytes); split the work or increase the server heap");
         }
         try {
             return Wire.object(JsonParser.parseString(new String(body, StandardCharsets.UTF_8)), "body");

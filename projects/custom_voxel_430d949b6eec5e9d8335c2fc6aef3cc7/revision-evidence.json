@@ -1,0 +1,137 @@
+{
+  "original_plan": "430d949b-6eec-5e9d-8335-c2fc6aef3cc7",
+  "candidate_plan": "0dedea48-0691-50b1-bcfb-c0253145de06",
+  "candidate_version": 2,
+  "candidate_model_sha256": "9911681921224d181acaf0bd895b3f6c370f09438b80068336d0226c49a4a88b",
+  "candidate_plan_sha256": "f5b707e83b23a534d820da8417e70e6c38f183cd579f24506d6d83efac1d55d8",
+  "model_decision": "审阅方案：仅将圆塔西窗（X=-14，Z=10）和南窗（X=-10至-9，Z=15）四层共24格未施工的淡蓝色染色玻璃改为蓝色染色玻璃。窗位、塔顶、其他建筑及原地形方案不变。",
+  "changed_cells": [
+    [
+      -14,
+      2,
+      10
+    ],
+    [
+      -14,
+      3,
+      10
+    ],
+    [
+      -14,
+      6,
+      10
+    ],
+    [
+      -14,
+      7,
+      10
+    ],
+    [
+      -14,
+      10,
+      10
+    ],
+    [
+      -14,
+      11,
+      10
+    ],
+    [
+      -14,
+      14,
+      10
+    ],
+    [
+      -14,
+      15,
+      10
+    ],
+    [
+      -10,
+      2,
+      15
+    ],
+    [
+      -10,
+      3,
+      15
+    ],
+    [
+      -10,
+      6,
+      15
+    ],
+    [
+      -10,
+      7,
+      15
+    ],
+    [
+      -10,
+      10,
+      15
+    ],
+    [
+      -10,
+      11,
+      15
+    ],
+    [
+      -10,
+      14,
+      15
+    ],
+    [
+      -10,
+      15,
+      15
+    ],
+    [
+      -9,
+      2,
+      15
+    ],
+    [
+      -9,
+      3,
+      15
+    ],
+    [
+      -9,
+      6,
+      15
+    ],
+    [
+      -9,
+      7,
+      15
+    ],
+    [
+      -9,
+      10,
+      15
+    ],
+    [
+      -9,
+      11,
+      15
+    ],
+    [
+      -9,
+      14,
+      15
+    ],
+    [
+      -9,
+      15,
+      15
+    ]
+  ],
+  "from": "minecraft:light_blue_stained_glass",
+  "to": "minecraft:blue_stained_glass",
+  "placed_cells_changed": 0,
+  "blender_preview_sha256": "d3cae936c6ec72ee1fcf9dfeb5008fc416ca67c5fec6576a671e4d6111ecf951",
+  "old_approval_rejected": true,
+  "candidate_rejected_by_test_player": true,
+  "original_job_resumed": true
+}

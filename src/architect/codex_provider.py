@@ -3,6 +3,8 @@
 import asyncio
 from base64 import b64encode
 from contextlib import aclosing
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from importlib.util import find_spec
 import json
@@ -22,7 +24,7 @@ from src.architect.design import (COTTAGE_ROOFS, COTTAGE_SIZES, DESIGNS, ENTRIES
 from src.architect.observations import rgb_png
 from src.architect.telemetry import model_turn
 from src.architect.providers import (ACTIONS, PROMPT, TASK_TOPICS, WORK_STRATEGIES, InvalidOutput,
-                                     ModelBudgetExhausted, ModelError, ModelRateLimited, ModelTimeout, parse_intent)
+                                     ModelBudgetExhausted, ModelCancelled, ModelError, ModelRateLimited, ModelTimeout, parse_intent)
 from src.architect.providers import _bad_constant, _unique_pairs
 from src.architect.grammar import LIGHTING, ROOF_STYLES
 from src.architect.scene import SCENE_SCHEMA, VISION_PROMPT, decode_scene, scene_context_message
@@ -186,6 +188,8 @@ class CodexProvider:
         self.max_turns = max_turns
         self.turns_started = 0
         self._lock = Lock()
+        self.should_stop = lambda: False
+        self.request_cancelled = ContextVar("architect_request_cancelled", default=lambda: False)
         self.budget = CodexBudget(budget_log, max_turns, max_tokens) if budget_log is not None else None
 
     def decide(self, context: dict) -> dict:
@@ -241,13 +245,13 @@ class CodexProvider:
         metrics = {"requested_model": self.model, "requested_effort": self.effort, "status": "reserved",
                    "context_bytes": len(message.encode("utf-8")), "context_sha256": sha256(message.encode()).hexdigest()}
         images = []
-        if purpose == "reflect":
-            if observation is not None or not 2 <= len(previews) <= 3:
-                raise ValueError("A Blender review needs two or three candidate images.")
+        if purpose == "reflect" or (purpose == "design" and previews):
+            if observation is not None or not 1 <= len(previews) <= 3 or (purpose == "reflect" and len(previews) < 2):
+                raise ValueError("A Blender review needs authorized candidate images.")
             for name, image in previews:
                 png, width, height = rgb_png(image, max_bytes=2_000_000, max_width=1024, max_height=768)
                 images.append((name, png, width, height))
-            metrics["purpose"] = "blender_design_review"
+            metrics["purpose"] = "blender_design_review" if purpose == "reflect" else "blender_design_preview"
         elif purpose == "correct":
             if observation is not None or previews:
                 raise ValueError("Patch correction uses the original issue and its verification report.")
@@ -273,7 +277,9 @@ class CodexProvider:
                                  content=content if images else message)
         instructions = terrain_design.instructions(purpose)
         schema = terrain_design.schema(purpose, MODULE_FIELDS)
-        timeout = max(self.timeout, 230 if purpose == "design" else 155)
+        # Each terrain design, preview review or correction is an independent
+        # turn; the persisted task budget still limits their combined use.
+        timeout = max(self.timeout, 1200)
         return self._metered(metrics, lambda: self._sdk_turn(inputs, instructions, schema,
                              lambda output: terrain_design.decode(output, purpose), metrics, timeout=timeout),
                              f"terrain_{purpose}")
@@ -293,6 +299,8 @@ class CodexProvider:
         return self._metered(metrics, lambda: invoke(payload, png, metrics), kind)
 
     def _metered(self, metrics, invoke, kind):
+        if self.should_stop() or self.request_cancelled.get()():
+            raise ModelCancelled("Codex request cancelled")
         with self._lock:
             if self.turns_started >= self.max_turns:
                 raise ModelBudgetExhausted("Codex turn budget exhausted")
@@ -300,7 +308,7 @@ class CodexProvider:
             self.turns_started += 1
         started = perf_counter()
         try:
-            result = asyncio.run(invoke())
+            result = asyncio.run(self._cancellable(invoke))
             if kind == "intent":
                 metrics["intent"] = {key: value for key, value in result.items() if key != "message"}
             elif kind == "scene":
@@ -310,6 +318,9 @@ class CodexProvider:
             else:
                 metrics["decision"] = {key: value for key, value in result.items() if key != "reason"}
             metrics["status"] = "completed"
+        except ModelCancelled:
+            metrics.update(status="cancelled", error={"kind": "cancelled"})
+            raise
         except TimeoutError:
             metrics.update(status="timeout", error={"kind": "timeout"})
             raise ModelTimeout("Codex turn timed out") from None
@@ -329,6 +340,34 @@ class CodexProvider:
             if self.budget and not self.budget.finish(sequence, metrics):
                 raise ModelBudgetExhausted("Codex token budget exceeded")
         return result, metrics
+
+    async def _cancellable(self, invoke):
+        task = asyncio.create_task(invoke())
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.5)
+                if self.should_stop() or self.request_cancelled.get()():
+                    if not task.done():
+                        task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
+                    raise ModelCancelled("Codex request cancelled")
+            return await task
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @contextmanager
+    def bind_cancel(self, cancelled):
+        token = self.request_cancelled.set(cancelled)
+        try:
+            yield
+        finally:
+            self.request_cancelled.reset(token)
 
     async def _turn(self, payload: str, metrics: dict) -> dict:
         from openai_codex import ExternalMessage
@@ -390,8 +429,15 @@ class CodexProvider:
                         inputs, output_schema=schema, model=self.model, effort=self.effort,
                         turn_service_tier="default", **safety_options(),
                     )
-                    async with aclosing(turn.stream()) as stream:
-                        result = await _collect_async_turn_result(self.checked_events(stream, metrics), turn_id=turn.id)
+                    try:
+                        async with aclosing(turn.stream()) as stream:
+                            result = await _collect_async_turn_result(self.checked_events(stream, metrics), turn_id=turn.id)
+                    except asyncio.CancelledError:
+                        try:
+                            await asyncio.wait_for(turn.interrupt(), timeout=5)
+                        except Exception:
+                            pass
+                        raise
                     metrics["sdk_duration_ms"] = result.duration_ms
                     if result.error:
                         metrics["error"] = safe_failure(result.error)

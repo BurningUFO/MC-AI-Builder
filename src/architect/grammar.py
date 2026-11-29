@@ -3,7 +3,7 @@
 from collections import deque
 from itertools import product
 
-from src.construction.plan import MAX_ACTIONS, WOOD_FAMILIES
+from src.construction.plan import WOOD_FAMILIES
 
 ROOF_STYLES = ("gable", "hip", "parapet")
 LIGHTING = ("torch", "lantern", "none")
@@ -51,8 +51,6 @@ def generate_roof(style, bounds, overhang=1, material="minecraft:spruce_planks",
     if ridge_axis not in ("x", "z"):
         raise ValueError("屋脊只能沿 x 或 z。")
     x0, x1, z0, z1 = x0 - overhang, x1 + overhang, z0 - overhang, z1 + overhang
-    if (x1 - x0 + 1) * (z1 - z0 + 1) > MAX_ACTIONS:
-        raise ValueError("屋顶出檐后的占地太大，请缩小屋顶。")
     full, slab = (material, {}), (prefix + "_slab", {"type": "top", "waterlogged": "false"})
     cells = {}
     for x, z in product(range(x0, x1 + 1), range(z0, z1 + 1)):
@@ -88,10 +86,6 @@ def generate_roof(style, bounds, overhang=1, material="minecraft:spruce_planks",
             })
         else:
             cells[x, y + rise, z] = full
-        if len(cells) > MAX_ACTIONS:
-            raise ValueError("坡屋顶展开后超出施工容量，请缩小屋顶或分段设计。")
-    if len(cells) > MAX_ACTIONS:
-        raise ValueError("屋顶展开后超出施工容量，请缩小屋顶或分段设计。")
     return cells
 
 

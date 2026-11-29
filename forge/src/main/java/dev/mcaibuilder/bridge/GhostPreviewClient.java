@@ -37,8 +37,8 @@ final class GhostPreviewClient {
             clear();
             return;
         }
+        var next = projection.append() && world == level ? new ArrayList<>(meshes) : new ArrayList<Mesh>();
         world = level;
-        var next = new ArrayList<Mesh>();
         for (var cell : projection.cells()) {
             List<AABB> boxes;
             int color = 0x76dcff;
