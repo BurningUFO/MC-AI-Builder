@@ -23,6 +23,8 @@ import java.io.IOException;
 public final class ForgeBridge {
     public static final String MOD_ID = "mcaibuilder";
     static final Logger LOGGER = LogUtils.getLogger();
+    private static final java.util.Set<String> CONTRACT_SUBCOMMANDS =
+            java.util.Set.of("skip_shortage", "swap_material");
     private static final java.util.regex.Pattern BUILDER_MENTION =
             java.util.regex.Pattern.compile("(?i)^@builder(?:\\s+|$)");
 
@@ -136,6 +138,8 @@ public final class ForgeBridge {
             }
             var id = observations.request(player, construction());
             player.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Architect] 已请求 NPC 观测 " + id));
+        } else if (!natural && CONTRACT_SUBCOMMANDS.contains(message.strip().split("\\s+", 2)[0])) {
+            service.receive(player, message);
         } else if (natural) {
             service.request(player, message);
         } else {

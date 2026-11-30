@@ -45,6 +45,7 @@ final class ConstructionJob {
     int placed;
     int removed;
     int deferred;
+    int deferredShortageCount;
     long stepStarted = -1;
     String approach;
     String supplyChoice;
@@ -108,6 +109,9 @@ final class ConstructionJob {
         job.addProperty("placed", placed);
         job.addProperty("removed", removed);
         job.addProperty("skipped", cursor - placed - removed);
+        if (deferredShortageCount > 0) {
+            job.addProperty("deferred_shortage_count", deferredShortageCount);
+        }
         job.addProperty("reopened", reopened);
         job.addProperty("temporary_blocks", scaffolds.size());
         if (autonomous) {
@@ -211,7 +215,9 @@ final class ConstructionJob {
         job.cursor = Wire.integer(data.get("processed"), "processed");
         job.placed = Wire.integer(data.get("placed"), "placed");
         job.removed = Wire.integer(data.get("removed"), "removed");
-        if (job.cursor < 0 || job.cursor > queue.size()) {
+        job.deferredShortageCount = data.has("deferred_shortage_count")
+                ? Wire.integer(data.get("deferred_shortage_count"), "deferred_shortage_count") : 0;
+        if (job.cursor < 0 || job.cursor > queue.size() || job.deferredShortageCount < 0) {
             throw Wire.invalid("Invalid construction cursor");
         }
         job.cancelling = data.has("cancelling") && data.get("cancelling").getAsBoolean();

@@ -10,6 +10,7 @@ from src.assets.catalog import build_index
 from src.assets.models import ModelLibrary
 from src.architect.telemetry import timed
 from src.core.building import Building, write_json
+from src.renderers.revision_preview import expected_review_files, render_revision_placeholder, resolve_render_mode
 
 
 def models_for_review(report: dict) -> tuple[Building, Building]:
@@ -54,8 +55,20 @@ def terrain_cutaway(model, report):
     return result if result.blocks else None
 
 
-def preview_review(report_path: Path, instance: Path, output: Path, blender: Path, *, multi_angle=False) -> Path:
+def preview_review(
+    report_path: Path,
+    instance: Path | None,
+    output: Path,
+    blender: Path | None,
+    *,
+    multi_angle: bool = False,
+    render_mode: str | None = None,
+) -> Path | dict:
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    mode = resolve_render_mode(render_mode)
+    if mode in ("skip", "mock"):
+        meta = render_revision_placeholder(report, output, multi_angle=multi_angle, render_mode=mode)
+        return meta if mode == "skip" else Path(meta["blend"])
     models = models_for_review(report)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -71,13 +84,8 @@ def preview_review(report_path: Path, instance: Path, output: Path, blender: Pat
         write_json(manifest, {"review": report, "indices": indices, "multi_angle": multi_angle}, compact=True)
         with timed("blender_render"):
             run_blender(blender.resolve(strict=True), ROOT / "src/renderers/revision_preview.py", manifest, ROOT, stage,
-                        timeout=(240 if "terrain" in report else 120) if multi_angle else None)
-        files = ("revision-review.blend", "current.png", "proposed.png")
-        if multi_angle:
-            files += ("proposed-rear.png",)
-            if ("terrain" in report and terrain_cutaway(models[1], report) is not None
-                    or report["new_version"]["building_id"].startswith("cottage_") and interior_cutaway(models[1]) is not None):
-                files += ("proposed-interior.png",)
+                        timeout=(240 if "terrain" in report else 120) if multi_angle else None, render_mode=mode)
+        files = expected_review_files(report, multi_angle=multi_angle, models=models)
         for file in files:
             (stage / file).replace(output / file)
     return output / "revision-review.blend"

@@ -1,0 +1,259 @@
+{
+  "before_model_sha256": "191be061bfa260f20fa1b39411abca0dcefae474ac4715cf336e1fc4fea066c1",
+  "final_model_sha256": "d0ec4d41c41869ab6087d0442c1924887cf607061fc5dd4597864711b9122f10",
+  "issue": {
+    "finding": "正门前 z=-8 的末级踏步在 Y=0，顶面比 z=-7 的门槛地板低整整一格，进门仍需跳跃。",
+    "effect": {
+      "kind": "blocks",
+      "box": {
+        "from": [
+          -1,
+          1,
+          -8
+        ],
+        "to": [
+          0,
+          1,
+          -8
+        ]
+      },
+      "block": "minecraft:stone_brick_stairs",
+      "properties": [
+        {
+          "name": "facing",
+          "value": "south"
+        },
+        {
+          "name": "half",
+          "value": "bottom"
+        }
+      ]
+    }
+  },
+  "rejected_attempt": {
+    "proposed_patch": {
+      "action": "edit",
+      "reason": "分层蓝瓦、曲面塔楼和内庭体量清楚，石墩随坡落地。现有5967格已超过4096格，不靠填实增量。仅将入口三级踏步各抬高一格，让末级与 Y=1 的门槛地板齐平，进门无需跳跃。",
+      "name": null,
+      "placement": null,
+      "sections": [
+        {
+          "id": "entry_stair_grade",
+          "role": "foundation",
+          "modules": [
+            {
+              "mode": "fill",
+              "from": [
+                -1,
+                -2,
+                -10
+              ],
+              "to": [
+                0,
+                -2,
+                -10
+              ],
+              "block": "minecraft:cobblestone"
+            },
+            {
+              "mode": "fill",
+              "from": [
+                -1,
+                -1,
+                -9
+              ],
+              "to": [
+                0,
+                -1,
+                -9
+              ],
+              "block": "minecraft:cobblestone"
+            },
+            {
+              "mode": "fill",
+              "from": [
+                -1,
+                0,
+                -8
+              ],
+              "to": [
+                0,
+                0,
+                -8
+              ],
+              "block": "minecraft:cobblestone"
+            },
+            {
+              "mode": "field",
+              "from": [
+                -1,
+                -1,
+                -10
+              ],
+              "to": [
+                0,
+                1,
+                -8
+              ],
+              "where": "y==z+9",
+              "block": "minecraft:stone_brick_stairs",
+              "properties": {
+                "facing": "south",
+                "half": "bottom"
+              }
+            }
+          ]
+        }
+      ],
+      "excavation": null,
+      "landings": null,
+      "observe": null,
+      "views": null,
+      "issue": {
+        "finding": "正门前 z=-8 的末级踏步在 Y=0，顶面比 z=-7 的门槛地板低整整一格，进门仍需跳跃。",
+        "effect": {
+          "kind": "blocks",
+          "box": {
+            "from": [
+              -1,
+              1,
+              -8
+            ],
+            "to": [
+              0,
+              1,
+              -8
+            ]
+          },
+          "block": "minecraft:stone_brick_stairs",
+          "properties": [
+            {
+              "name": "facing",
+              "value": "south"
+            },
+            {
+              "name": "half",
+              "value": "bottom"
+            }
+          ]
+        }
+      }
+    },
+    "outcome": "rejected",
+    "reason": "改动碰到了未选中的建筑部分，请缩小范围或保留交接处。"
+  },
+  "verified_attempt": {
+    "proposed_patch": {
+      "action": "edit",
+      "reason": "保留原踏步和石基作承托，仅在 z=-10 至 -8 的原踏步上方加铺三级朝南石砖踏步。首级从自然地面半格起步，末级高侧与 Y=1 的门槛齐平，进门无需跳跃。",
+      "name": null,
+      "placement": null,
+      "sections": [
+        {
+          "id": "entry_stair_grade",
+          "role": "foundation",
+          "modules": [
+            {
+              "mode": "field",
+              "from": [
+                -1,
+                -1,
+                -10
+              ],
+              "to": [
+                0,
+                1,
+                -8
+              ],
+              "where": "y==z+9",
+              "block": "minecraft:stone_brick_stairs",
+              "properties": {
+                "facing": "south",
+                "half": "bottom"
+              }
+            }
+          ]
+        }
+      ],
+      "excavation": null,
+      "landings": null,
+      "observe": null,
+      "views": null
+    },
+    "outcome": "verified",
+    "effect": {
+      "kind": "blocks",
+      "box": {
+        "from": [
+          -1,
+          1,
+          -8
+        ],
+        "to": [
+          0,
+          1,
+          -8
+        ]
+      },
+      "expected": "minecraft:stone_brick_stairs[facing=south,half=bottom]",
+      "before": 0,
+      "after": 2
+    }
+  },
+  "verified_patch": {
+    "action": "edit",
+    "reason": "保留原踏步和石基作承托，仅在 z=-10 至 -8 的原踏步上方加铺三级朝南石砖踏步。首级从自然地面半格起步，末级高侧与 Y=1 的门槛齐平，进门无需跳跃。",
+    "name": null,
+    "placement": null,
+    "sections": [
+      {
+        "id": "entry_stair_grade",
+        "role": "foundation",
+        "modules": [
+          {
+            "mode": "field",
+            "from": [
+              -1,
+              -1,
+              -10
+            ],
+            "to": [
+              0,
+              1,
+              -8
+            ],
+            "where": "y==z+9",
+            "block": "minecraft:stone_brick_stairs",
+            "properties": {
+              "facing": "south",
+              "half": "bottom"
+            }
+          }
+        ]
+      }
+    ],
+    "excavation": null,
+    "landings": null,
+    "observe": null,
+    "views": null
+  },
+  "verified_effect": {
+    "kind": "blocks",
+    "box": {
+      "from": [
+        -1,
+        1,
+        -8
+      ],
+      "to": [
+        0,
+        1,
+        -8
+      ]
+    },
+    "expected": "minecraft:stone_brick_stairs[facing=south,half=bottom]",
+    "before": 0,
+    "after": 2
+  },
+  "changed_cells": 6
+}

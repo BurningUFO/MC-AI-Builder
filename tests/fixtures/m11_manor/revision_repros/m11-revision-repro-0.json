@@ -1,0 +1,27 @@
+{
+  "action": "edit",
+  "reason": "供审阅：仅将圆塔西侧与南侧未施工的淡蓝色窗玻璃改为蓝色。窗位、屋顶、其他建筑及地形方案均不变。",
+  "name": null,
+  "placement": null,
+  "sections": [
+    {
+      "id": "round_tower",
+      "role": "structure",
+      "modules": [
+        {"mode":"field","from":[-14,2,5],"to":[-4,15,15],"where":"((x+9)*(x+9)+(z-10)*(z-10)-18)//12==0","block":"quark:limestone_bricks","properties":null},
+        {"mode":"field","from":[-14,4,5],"to":[-4,12,15],"where":"y%4==0 and ((x+9)*(x+9)+(z-10)*(z-10)-18)//12==0","block":"quark:polished_limestone","properties":null},
+        {"mode":"field","from":[-14,2,10],"to":[-14,15,10],"where":"(y-2)%4<2","block":"minecraft:blue_stained_glass","properties":null},
+        {"mode":"field","from":[-10,2,15],"to":[-9,15,15],"where":"(y-2)%4<2","block":"minecraft:blue_stained_glass","properties":null},
+        {"mode":"field","from":[-15,16,4],"to":[-3,16,16],"where":"(x+9)*(x+9)+(z-10)*(z-10)<=36","block":"quark:blue_shingles","properties":null},
+        {"mode":"field","from":[-14,17,5],"to":[-4,17,15],"where":"((x+9)*(x+9)+(z-10)*(z-10)-17)//13==0","block":"quark:blue_shingles","properties":null},
+        {"mode":"field","from":[-13,18,6],"to":[-5,18,14],"where":"((x+9)*(x+9)+(z-10)*(z-10)-10)//11==0","block":"quark:light_blue_shingles","properties":null},
+        {"mode":"field","from":[-12,19,7],"to":[-6,19,13],"where":"((x+9)*(x+9)+(z-10)*(z-10)-4)//9==0","block":"quark:light_blue_shingles","properties":null},
+        {"mode":"field","from":[-11,20,8],"to":[-7,20,12],"where":"(x+9)*(x+9)+(z-10)*(z-10)<=6","block":"quark:light_blue_shingles","properties":null}
+      ]
+    }
+  ],
+  "excavation": null,
+  "landings": null,
+  "observe": null,
+  "views": null
+}

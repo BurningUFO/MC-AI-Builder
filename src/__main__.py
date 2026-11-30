@@ -30,6 +30,7 @@ from src.design import (
     ARTIFACTS, RENDER_RUN, SOURCE, VIEWS, compare_blueprints, create_project, digest, image_selection,
     input_hashes, project_design, read_groups, read_json, restore, snapshot, stage_settings, write_groups,
 )
+from src.renderers.revision_preview import TINY_PNG_BYTES, resolve_render_mode
 from src.renderers.views import FULL_SCENE, PREVIEWS, VERIFICATION_FILE, Box, preview_for, view_catalog
 
 
@@ -145,7 +146,10 @@ def prepare_environment() -> dict[str, str]:
 
 
 def run_blender(executable: Path, script: Path, *script_args, scene: Path | None = None,
-                timeout: float | None = None) -> None:
+                timeout: float | None = None, render_mode: str | None = None) -> None:
+    mode = resolve_render_mode(render_mode)
+    if mode in ("skip", "mock"):
+        raise RuntimeError(f"Blender subprocess blocked by no-GPU guardrail (MC_AI_BUILDER_RENDER_MODE={mode}).")
     command = [str(executable), "--background", "--factory-startup", "--offline-mode", "--disable-autoexec"]
     if scene is not None:
         command.append(str(scene))
@@ -156,8 +160,9 @@ def run_blender(executable: Path, script: Path, *script_args, scene: Path | None
     subprocess.run(command, cwd=ROOT, env=environment, check=True, timeout=timeout)
 
 
-def verify_project(executable, data, folder, sample, preview, *, timeout=None):
-    run_blender(executable, VERIFY_SCRIPT, data, folder, sample, scene=folder / preview.scene_file, timeout=timeout)
+def verify_project(executable, data, folder, sample, preview, *, timeout=None, render_mode: str | None = None):
+    run_blender(executable, VERIFY_SCRIPT, data, folder, sample, scene=folder / preview.scene_file,
+                timeout=timeout, render_mode=render_mode)
 
 
 def refresh_project_index(data, building, instance, *, vanilla=False, standalone=False, approximate=False):
@@ -177,13 +182,28 @@ def refresh_project_index(data, building, instance, *, vanilla=False, standalone
     write_materials(data.with_name("materials.csv"), catalog)
 
 
-def render_project(blender, data, output, sample, *, quality="final", instance=None, vanilla=False, timeout=None):
+def render_project(blender, data, output, sample, *, quality="final", instance=None, vanilla=False,
+                   timeout=None, render_mode: str | None = None):
     data = data.resolve(strict=True)
     output = output.resolve()
     building = Building.read(data)
     preview = preview_for(sample, building, name=data.parent.name)
-    index = data.with_name("material-index.json")
     digest = sha256(data.read_bytes()).hexdigest()
+    mode = resolve_render_mode(render_mode)
+    if mode == "skip":
+        return {"mode": "skip", "skipped": True, "building_sha256": digest, "scene_file": preview.scene_file}
+    if mode == "mock":
+        output.mkdir(parents=True, exist_ok=True)
+        for name in preview.files:
+            target = output / name
+            if name == VERIFICATION_FILE:
+                write_json(target, {"mock": True, "building_sha256": digest})
+            elif name.endswith(".blend"):
+                target.write_bytes(b"BLENDER-v502MOCK\n" + digest.encode("ascii") + b"\n")
+            else:
+                target.write_bytes(TINY_PNG_BYTES)
+        return output / preview.scene_file
+    index = data.with_name("material-index.json")
     if instance is not None and not verified_index(index, digest):
         refresh_project_index(data, building, instance, vanilla=vanilla)
     if not verified_index(index, digest):
@@ -192,8 +212,9 @@ def render_project(blender, data, output, sample, *, quality="final", instance=N
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".render-", dir=output.parent) as temp:
         staged = Path(temp)
-        run_blender(executable, RENDER_SCRIPT, data, index, ROOT, staged, sample, quality, timeout=timeout)
-        verify_project(executable, data, staged, sample, preview, timeout=timeout)
+        run_blender(executable, RENDER_SCRIPT, data, index, ROOT, staged, sample, quality,
+                    timeout=timeout, render_mode=mode)
+        verify_project(executable, data, staged, sample, preview, timeout=timeout, render_mode=mode)
         output.mkdir(parents=True, exist_ok=True)
         for name in preview.files:
             (staged / name).replace(output / name)

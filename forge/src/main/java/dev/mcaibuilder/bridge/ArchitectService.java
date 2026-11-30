@@ -5,10 +5,14 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import dev.mcaibuilder.bridge.contracts.ChatActionButton;
+import dev.mcaibuilder.bridge.contracts.ChatActionEnvelope;
+import dev.mcaibuilder.bridge.contracts.WorldDigest;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -202,6 +206,10 @@ final class ArchitectService {
             case "pause", "resume", "cancel" -> {
                 UUID id = parts.length == 2 ? parseUuid(parts[1]) : session.active;
                 control(player, session, id, verb);
+                return;
+            }
+            case "skip_shortage", "swap_material" -> {
+                handleContractSubcommand(player, session, verb, parts.length == 2 ? parts[1] : "");
                 return;
             }
             default -> { }
@@ -412,7 +420,21 @@ final class ArchitectService {
                 context.addProperty("final_verified", construction.verifiedFinishedSite(session.active));
             }
         }
+        WorldDigest digest = currentWorldDigest(player, session);
+        if (digest != null) {
+            context.add("world_digest", digest.toJson());
+        }
         session.request = new Request(context, currentJob());
+    }
+
+    private WorldDigest currentWorldDigest(ServerPlayer player, Session session) {
+        return null;
+    }
+
+    private void handleContractSubcommand(ServerPlayer player, Session session, String verb, String args) {
+        ForgeBridge.LOGGER.info("architect_contract_subcommand player={} verb={} args={}",
+                player.getUUID(), verb, args);
+        tell(player, "已收到操作指令（" + verb + "），待对应施工模块处理。");
     }
 
     private JsonObject supplyContext(Session session, UUID owner) {
@@ -874,7 +896,17 @@ final class ArchitectService {
         Pending pending = requireRequest(body);
         Session session = pending.session;
         ServerPlayer player = pending.player;
-        String message = Wire.string(body.get("message"), "message").strip();
+        ChatActionEnvelope envelope = null;
+        if (body.has("envelope") && !body.get("envelope").isJsonNull()) {
+            try {
+                envelope = ChatActionEnvelope.fromJson(Wire.object(body.get("envelope"), "envelope"));
+            } catch (IllegalArgumentException badEnvelope) {
+                throw Wire.invalid(badEnvelope.getMessage());
+            }
+        }
+        String message = body.has("message") && !body.get("message").isJsonNull()
+                ? Wire.string(body.get("message"), "message").strip()
+                : envelope != null ? envelope.replyText() : "";
         if (message.isEmpty() || message.length() > 600 || message.chars().anyMatch(Character::isISOControl)) {
             throw Wire.invalid("Reply must be 1–600 printable characters");
         }
@@ -891,6 +923,24 @@ final class ArchitectService {
                 }
                 materialLines.add(line);
             }
+        } else if (envelope != null) {
+            materialLines.addAll(envelope.materialLines());
+        }
+        List<ChatActionButton> customButtons = new ArrayList<>();
+        if (body.has("chat_actions") && !body.get("chat_actions").isJsonNull()) {
+            var rows = Wire.array(body.get("chat_actions"), "chat_actions");
+            if (rows.size() > 8) {
+                throw Wire.invalid("Too many chat actions");
+            }
+            for (var row : rows) {
+                try {
+                    customButtons.add(ChatActionButton.fromJson(Wire.object(row, "chat_action")));
+                } catch (IllegalArgumentException badButton) {
+                    throw Wire.invalid(badButton.getMessage());
+                }
+            }
+        } else if (envelope != null) {
+            customButtons.addAll(envelope.buttons());
         }
         if (body.has("visual_answer")) {
             Request request = session.request;
@@ -926,11 +976,18 @@ final class ArchitectService {
                 }
             }
             GhostPreview.show(player, session.request.stagedReport);
-            UUID id = session.draft.id();
-            tell(player, Component.literal("回复「建吧」或 ")
-                    .append(button("批准", "approve " + id)).append("  ").append(button("拒绝", "reject " + id)));
+            if (!customButtons.isEmpty()) {
+                renderActionButtons(player, customButtons);
+            } else {
+                UUID id = session.draft.id();
+                tell(player, Component.literal("回复「建吧」或 ")
+                        .append(button("批准", "approve " + id)).append("  ").append(button("拒绝", "reject " + id)));
+            }
         } else {
             tell(player, message);
+            for (String line : materialLines) {
+                tell(player, line);
+            }
             if (body.has("control")) {
                 String control = Wire.string(body.get("control"), "control");
                 if (ownedJob(session) != null && (control.equals("resume") || control.equals("cancel"))) {
@@ -938,9 +995,40 @@ final class ArchitectService {
                             control + " " + session.active));
                 }
             }
+            if (!customButtons.isEmpty()) {
+                renderActionButtons(player, customButtons);
+            }
         }
         session.request = null;
         return ok();
+    }
+
+    private static void renderActionButtons(ServerPlayer player, List<ChatActionButton> buttons) {
+        MutableComponent row = Component.empty();
+        for (int i = 0; i < buttons.size(); i++) {
+            if (i > 0) {
+                row.append("  ");
+            }
+            ChatActionButton spec = buttons.get(i);
+            var color = switch (spec.style()) {
+                case "danger" -> net.minecraft.ChatFormatting.RED;
+                case "muted" -> net.minecraft.ChatFormatting.GRAY;
+                case "secondary" -> net.minecraft.ChatFormatting.AQUA;
+                default -> net.minecraft.ChatFormatting.GREEN;
+            };
+            MutableComponent btn = Component.literal("[" + spec.label() + "]")
+                    .withStyle(style -> {
+                        var updated = style.withColor(color).withUnderlined(true)
+                                .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, spec.toArchitectCommand()));
+                        if (spec.hoverText() != null) {
+                            updated = updated.withHoverEvent(
+                                    new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(spec.hoverText())));
+                        }
+                        return updated;
+                    });
+            row.append(btn);
+        }
+        tell(player, row);
     }
 
     JsonObject preview(JsonObject body) {

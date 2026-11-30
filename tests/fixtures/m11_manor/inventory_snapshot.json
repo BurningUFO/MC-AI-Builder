@@ -1,0 +1,312 @@
+{
+  "scan_radius": 16,
+  "scan_center": [
+    254,
+    81,
+    25
+  ],
+  "origin": [
+    254,
+    82,
+    37
+  ],
+  "mode": "survival",
+  "warehouse_approved": true,
+  "containers_count": 3,
+  "containers": [
+    {
+      "position": [
+        256,
+        81,
+        24
+      ],
+      "items": {
+        "handcrafted:dark_oak_table": 6,
+        "handcrafted:oak_table": 1,
+        "handcrafted:spruce_chair": 24,
+        "handcrafted:spruce_table": 12,
+        "minecraft:brick_slab": 3,
+        "minecraft:bricks": 5,
+        "minecraft:cobblestone": 119,
+        "minecraft:crafting_table": 1,
+        "minecraft:dark_oak_planks": 255,
+        "minecraft:dark_oak_stairs": 27,
+        "minecraft:diamond_axe": 1,
+        "minecraft:diamond_pickaxe": 1,
+        "minecraft:diamond_shovel": 1,
+        "minecraft:dirt": 128,
+        "minecraft:spruce_stairs": 62,
+        "minecraft:stone_brick_slab": 14,
+        "minecraft:stone_brick_stairs": 18,
+        "minecraft:stone_bricks": 120,
+        "minecraft:stripped_spruce_log": 192
+      }
+    },
+    {
+      "position": [
+        252,
+        82,
+        23
+      ],
+      "items": {
+        "minecraft:dirt": 64,
+        "minecraft:glass": 260,
+        "minecraft:lantern": 3,
+        "minecraft:light_blue_stained_glass": 24,
+        "minecraft:polished_andesite": 138,
+        "minecraft:spruce_door": 2,
+        "minecraft:spruce_planks": 256,
+        "minecraft:stripped_spruce_log": 169,
+        "quark:blue_shingles": 320,
+        "quark:polished_limestone": 192
+      }
+    },
+    {
+      "position": [
+        242,
+        78,
+        23
+      ],
+      "items": {
+        "minecraft:spruce_planks": 969,
+        "quark:blue_shingles": 610,
+        "quark:blue_shingles_slab": 62,
+        "quark:blue_shingles_stairs": 327,
+        "quark:light_blue_shingles": 336,
+        "quark:light_blue_shingles_slab": 18,
+        "quark:light_blue_shingles_stairs": 88,
+        "quark:limestone_bricks": 1081,
+        "quark:polished_limestone": 116
+      }
+    }
+  ],
+  "warehouse_items": {
+    "handcrafted:dark_oak_table": 6,
+    "handcrafted:oak_table": 1,
+    "handcrafted:spruce_chair": 24,
+    "handcrafted:spruce_table": 12,
+    "minecraft:brick_slab": 3,
+    "minecraft:bricks": 5,
+    "minecraft:cobblestone": 119,
+    "minecraft:crafting_table": 1,
+    "minecraft:dark_oak_planks": 255,
+    "minecraft:dark_oak_stairs": 27,
+    "minecraft:diamond_axe": 1,
+    "minecraft:diamond_pickaxe": 1,
+    "minecraft:diamond_shovel": 1,
+    "minecraft:dirt": 192,
+    "minecraft:glass": 260,
+    "minecraft:lantern": 3,
+    "minecraft:light_blue_stained_glass": 24,
+    "minecraft:polished_andesite": 138,
+    "minecraft:spruce_door": 2,
+    "minecraft:spruce_planks": 1225,
+    "minecraft:spruce_stairs": 62,
+    "minecraft:stone_brick_slab": 14,
+    "minecraft:stone_brick_stairs": 18,
+    "minecraft:stone_bricks": 120,
+    "minecraft:stripped_spruce_log": 361,
+    "quark:blue_shingles": 930,
+    "quark:blue_shingles_slab": 62,
+    "quark:blue_shingles_stairs": 327,
+    "quark:light_blue_shingles": 336,
+    "quark:light_blue_shingles_slab": 18,
+    "quark:light_blue_shingles_stairs": 88,
+    "quark:limestone_bricks": 1081,
+    "quark:polished_limestone": 308
+  },
+  "requirements": {
+    "handcrafted:dark_oak_table": {
+      "unit": "items",
+      "required": 6,
+      "warehouse": 6,
+      "missing": 0
+    },
+    "handcrafted:oak_table": {
+      "unit": "items",
+      "required": 1,
+      "warehouse": 1,
+      "missing": 0
+    },
+    "handcrafted:spruce_chair": {
+      "unit": "items",
+      "required": 24,
+      "warehouse": 24,
+      "missing": 0
+    },
+    "handcrafted:spruce_table": {
+      "unit": "items",
+      "required": 12,
+      "warehouse": 12,
+      "missing": 0
+    },
+    "minecraft:brick_slab": {
+      "unit": "items",
+      "required": 3,
+      "warehouse": 3,
+      "missing": 0
+    },
+    "minecraft:bricks": {
+      "unit": "items",
+      "required": 5,
+      "warehouse": 5,
+      "missing": 0
+    },
+    "minecraft:cobblestone": {
+      "unit": "items",
+      "required": 119,
+      "warehouse": 119,
+      "missing": 0
+    },
+    "minecraft:dark_oak_planks": {
+      "unit": "items",
+      "required": 255,
+      "warehouse": 255,
+      "missing": 0
+    },
+    "minecraft:dark_oak_stairs": {
+      "unit": "items",
+      "required": 27,
+      "warehouse": 27,
+      "missing": 0
+    },
+    "minecraft:glass": {
+      "unit": "items",
+      "required": 260,
+      "warehouse": 260,
+      "missing": 0
+    },
+    "minecraft:lantern": {
+      "unit": "items",
+      "required": 3,
+      "warehouse": 3,
+      "missing": 0
+    },
+    "minecraft:light_blue_stained_glass": {
+      "unit": "items",
+      "required": 24,
+      "warehouse": 24,
+      "missing": 0
+    },
+    "minecraft:polished_andesite": {
+      "unit": "items",
+      "required": 138,
+      "warehouse": 138,
+      "missing": 0
+    },
+    "minecraft:spruce_door": {
+      "unit": "items",
+      "required": 2,
+      "warehouse": 2,
+      "missing": 0
+    },
+    "minecraft:spruce_planks": {
+      "unit": "items",
+      "required": 1225,
+      "warehouse": 1225,
+      "missing": 0
+    },
+    "minecraft:spruce_stairs": {
+      "unit": "items",
+      "required": 62,
+      "warehouse": 62,
+      "missing": 0
+    },
+    "minecraft:stone_brick_slab": {
+      "unit": "items",
+      "required": 14,
+      "warehouse": 14,
+      "missing": 0
+    },
+    "minecraft:stone_brick_stairs": {
+      "unit": "items",
+      "required": 18,
+      "warehouse": 18,
+      "missing": 0
+    },
+    "minecraft:stone_bricks": {
+      "unit": "items",
+      "required": 120,
+      "warehouse": 120,
+      "missing": 0
+    },
+    "minecraft:stripped_spruce_log": {
+      "unit": "items",
+      "required": 361,
+      "warehouse": 361,
+      "missing": 0
+    },
+    "quark:blue_shingles": {
+      "unit": "items",
+      "required": 930,
+      "warehouse": 930,
+      "missing": 0
+    },
+    "quark:blue_shingles_slab": {
+      "unit": "items",
+      "required": 62,
+      "warehouse": 62,
+      "missing": 0
+    },
+    "quark:blue_shingles_stairs": {
+      "unit": "items",
+      "required": 327,
+      "warehouse": 327,
+      "missing": 0
+    },
+    "quark:dark_oak_bookshelf": {
+      "unit": "items",
+      "required": 30,
+      "warehouse": 0,
+      "missing": 30
+    },
+    "quark:light_blue_shingles": {
+      "unit": "items",
+      "required": 336,
+      "warehouse": 336,
+      "missing": 0
+    },
+    "quark:light_blue_shingles_slab": {
+      "unit": "items",
+      "required": 18,
+      "warehouse": 18,
+      "missing": 0
+    },
+    "quark:light_blue_shingles_stairs": {
+      "unit": "items",
+      "required": 88,
+      "warehouse": 88,
+      "missing": 0
+    },
+    "quark:limestone_bricks": {
+      "unit": "items",
+      "required": 1081,
+      "warehouse": 1081,
+      "missing": 0
+    },
+    "quark:polished_limestone": {
+      "unit": "items",
+      "required": 308,
+      "warehouse": 308,
+      "missing": 0
+    },
+    "quark:spruce_bookshelf": {
+      "unit": "items",
+      "required": 112,
+      "warehouse": 0,
+      "missing": 112
+    }
+  },
+  "shortages": {
+    "quark:dark_oak_bookshelf": 30,
+    "quark:spruce_bookshelf": 112
+  },
+  "deliberate_furnishing_shortages": [
+    "quark:spruce_bookshelf",
+    "quark:dark_oak_bookshelf"
+  ],
+  "restock_reference": {
+    "spruce_bookshelf_supplied": 112,
+    "dark_oak_bookshelf_supplied": 30
+  }
+}

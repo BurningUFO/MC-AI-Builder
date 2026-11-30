@@ -3,13 +3,18 @@
 from hashlib import sha256
 import json
 from pathlib import Path
-from uuid import uuid4
 import re
+from typing import Any, Mapping
+from uuid import uuid4
 
 from src.core.building import Building, Position, write_json
+from src.core.contracts import BuildPhase, DEFAULT_STEP_CONTRACT, StepContract
 
 
 SCHEMA_VERSION = 1
+PLAN_SCHEMA_V2 = 2
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION, PLAN_SCHEMA_V2)
+NON_MODEL_ACTION_KEYS = frozenset({"item_id", "phase", "cluster_id", "defer_on_shortage"})
 WOOD_FAMILIES = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry")
 VANILLA_BLOCKS = frozenset(f"minecraft:{name}" for name in (
     "stone", "cobblestone", "stone_bricks", "oak_planks", "spruce_planks", "dark_oak_planks",
@@ -25,6 +30,14 @@ VANILLA_BLOCKS = frozenset(f"minecraft:{name}" for name in (
 ))
 
 
+def canonical_model_sha256(actions: list[dict[str, Any]]) -> str:
+    """Compute pure geometric/state hash excluding item_id and v2 scheduling annotations."""
+    ordered = sorted(actions, key=lambda entry: (entry["local"][1], entry["local"][2], entry["local"][0]))
+    model = [{key: value for key, value in action.items() if key not in NON_MODEL_ACTION_KEYS} for action in ordered]
+    canonical = json.dumps(model, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def make_plan(
     building: Building,
     *,
@@ -35,8 +48,10 @@ def make_plan(
     lighting: bool = False,
     localized: bool = False,
     source_project: str | None = None,
+    schema_version: int | None = None,
+    step_contracts: Mapping[Position, StepContract | Mapping[str, Any]] | None = None,
 ) -> dict:
-    """Carry explicit states and optional block-entity data to the backend."""
+    """Carry explicit states, optional block-entity data, and optional v2 step contracts to the backend."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", building_id):
         raise ValueError("Building ID must be 1–64 lowercase letters, digits, dots, underscores or hyphens.")
     if type(version) is not int or not 1 <= version <= 2_147_483_647:
@@ -50,12 +65,29 @@ def make_plan(
     if not building.blocks:
         raise ValueError("A construction plan needs at least one target block.")
 
+    effective_schema = (
+        (PLAN_SCHEMA_V2 if step_contracts is not None else SCHEMA_VERSION)
+        if schema_version is None else schema_version
+    )
+    if type(effective_schema) is not int or effective_schema not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(f"Unsupported plan schema_version: {effective_schema!r}")
+    if effective_schema == SCHEMA_VERSION and step_contracts:
+        raise ValueError("step_contracts require schema_version=2.")
+
+    normalized_contracts: dict[Position, StepContract] = {}
+    if step_contracts is not None:
+        for pos, meta in step_contracts.items():
+            coord = (pos[0], pos[1], pos[2])
+            if coord not in building.blocks:
+                raise ValueError(f"step_contracts position {coord} is not present in building blocks.")
+            normalized_contracts[coord] = StepContract.from_dict(meta)
+
     minimum, maximum = building.bounds()
     actions = []
     # Place lower layers first so foundations and support faces are available.
     for (x, y, z), block in sorted(building.blocks.items(), key=lambda entry: (entry[0][1], entry[0][2], entry[0][0])):
         block_id = block.state.block_id
-        action = {
+        action: dict[str, Any] = {
             "local": [x, y, z],
             "id": block_id,
             "properties": dict(block.state.properties),
@@ -66,13 +98,18 @@ def make_plan(
             if source_project is not None:
                 raise ValueError("工程包含容器内容或其他方块实体数据，施工只支持空的原版或模组设施。")
             action["block_entity"] = block.block_entity
+        if effective_schema >= PLAN_SCHEMA_V2:
+            contract = normalized_contracts.get((x, y, z), DEFAULT_STEP_CONTRACT)
+            action["phase"] = contract.phase.value
+            if contract.cluster_id is not None:
+                action["cluster_id"] = contract.cluster_id
+            if contract.defer_on_shortage:
+                action["defer_on_shortage"] = True
         actions.append(action)
 
-    model = [{key: value for key, value in action.items() if key != "item_id"} for action in actions]
-    canonical = json.dumps(model, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
     return {
-        "schema_version": SCHEMA_VERSION,
-        "model_sha256": sha256(canonical.encode("utf-8")).hexdigest(),
+        "schema_version": effective_schema,
+        "model_sha256": canonical_model_sha256(actions),
         "plan_id": str(uuid4()),
         "building_id": building_id,
         "building_version": version,
@@ -86,6 +123,26 @@ def make_plan(
         "local_bounds": {"min": list(minimum), "max": list(maximum)},
         "actions": actions,
     }
+
+
+def read_action_contracts(plan: Mapping[str, Any]) -> dict[Position, StepContract]:
+    """Validate plan schema (v1 or v2) and return resolved StepContract per local position."""
+    schema = plan.get("schema_version")
+    if type(schema) is not int or schema not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(f"Expected plan schema 1 or 2, got {schema!r}")
+    actions = plan.get("actions")
+    if not isinstance(actions, list) or not actions:
+        raise ValueError("Plan actions must be a non-empty list.")
+    resolved: dict[Position, StepContract] = {}
+    for row in actions:
+        local = row["local"]
+        pos = (local[0], local[1], local[2])
+        if pos in resolved:
+            raise ValueError(f"Duplicate local position in plan: {pos}")
+        resolved[pos] = StepContract.from_dict(row) if schema >= PLAN_SCHEMA_V2 else DEFAULT_STEP_CONTRACT
+    if "model_sha256" in plan and plan["model_sha256"] != canonical_model_sha256(actions):
+        raise ValueError("Model content hash does not match the supplied blocks.")
+    return resolved
 
 
 def demo_wall() -> Building:

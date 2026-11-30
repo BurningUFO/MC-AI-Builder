@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('Build', 'Client', 'ArchitectClient', 'Smoke', 'M2Smoke', 'M2Bmc4', 'M3Smoke', 'M3Bmc4', 'M3Live')]
+    [ValidateSet('Build', 'Test', 'Client', 'ArchitectClient', 'Smoke', 'M2Smoke', 'M2Bmc4', 'M3Smoke', 'M3Bmc4', 'M3Live')]
     [string] $Action,
     [string] $JavaHome,
     [string] $SourceInstance = "$env:USERPROFILE\Desktop\PCL2-214-Test\.minecraft\versions\BMC4",
@@ -23,7 +23,7 @@ if (-not $JavaHome) {
         (Join-Path $project 'tools\java-17')
     )
     $JavaHome = $candidates | Where-Object {
-        $_ -and (Test-Path -LiteralPath (Join-Path $_ 'bin\javac.exe'))
+        $_ -and (Test-Path -LiteralPath (Join-Path $_ 'bin\javac.exe') -ErrorAction SilentlyContinue)
     } | Where-Object {
         (& (Join-Path $_ 'bin\javac.exe') -version 2>&1 | Out-String) -match 'javac 17(\.|\s)'
     } | Select-Object -First 1
@@ -71,6 +71,12 @@ try {
         } finally {
             Pop-Location
         }
+    } elseif ($Action -eq 'Test') {
+        if (-not (Test-Path -LiteralPath $python)) {
+            throw 'The existing .venv Python is required. See docs\README.md.'
+        }
+        & $python -B -m tools.java_offline_test --java-home $JavaHome
+        if ($LASTEXITCODE -ne 0) { throw "Java offline tests exited with code $LASTEXITCODE." }
     } else {
         if (-not (Test-Path -LiteralPath $python)) {
             throw 'The existing .venv Python is required. See docs\README.md.'

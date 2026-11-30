@@ -1,6 +1,7 @@
 package dev.mcaibuilder.bridge;
 
 import com.google.gson.JsonObject;
+import dev.mcaibuilder.bridge.contracts.StepContract;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -10,7 +11,17 @@ import net.minecraftforge.registries.ForgeRegistries;
 import java.util.List;
 import java.util.Set;
 
-record WorkStep(BuildPlan.Target target, BlockState before, boolean remove, boolean clearance) {
+record WorkStep(BuildPlan.Target target, BlockState before, boolean remove, boolean clearance, StepContract stepContract) {
+    WorkStep {
+        stepContract = stepContract == null
+                ? (remove || target == null ? StepContract.DEFAULT : target.stepContract())
+                : stepContract;
+    }
+
+    WorkStep(BuildPlan.Target target, BlockState before, boolean remove, boolean clearance) {
+        this(target, before, remove, clearance, remove ? StepContract.DEFAULT : target.stepContract());
+    }
+
     WorkStep(BuildPlan.Target target, BlockState before, boolean remove) {
         this(target, before, remove, false);
     }
@@ -53,6 +64,9 @@ record WorkStep(BuildPlan.Target target, BlockState before, boolean remove, bool
         data.add("expected_before", Wire.state(before));
         if (!remove) {
             data.addProperty("item_id", ForgeRegistries.ITEMS.getKey(target.item()).toString());
+            if (!stepContract.isDefault()) {
+                stepContract.writeTo(data, true);
+            }
         }
         data.addProperty("status", status);
         return data;
@@ -89,7 +103,17 @@ record WorkStep(BuildPlan.Target target, BlockState before, boolean remove, bool
                 if (target == null || target.state() != after || (!before.isAir() && before != after)) {
                     throw Wire.invalid("Unsafe placement in the journal");
                 }
-                yield new WorkStep(target, before, false);
+                final StepContract contract;
+                if (data.has("phase") || data.has("cluster_id") || data.has("defer_on_shortage")) {
+                    try {
+                        contract = StepContract.fromJson(data);
+                    } catch (IllegalArgumentException badStep) {
+                        throw Wire.invalid(badStep.getMessage());
+                    }
+                } else {
+                    contract = target.stepContract();
+                }
+                yield new WorkStep(target, before, false, false, contract);
             }
             default -> throw Wire.invalid("Unknown journal operation");
         };

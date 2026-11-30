@@ -3,6 +3,8 @@ package dev.mcaibuilder.bridge;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import dev.mcaibuilder.bridge.contracts.PlanContract;
+import dev.mcaibuilder.bridge.contracts.StepContract;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
@@ -32,7 +34,14 @@ import java.util.UUID;
 
 record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotation rotation, String modelHash,
                  List<Target> targets, Map<BlockPos, Target> byPosition, BuildSite.Box worldBounds, boolean lighting,
-                 boolean localized, String sourceProject, TerrainDesign terrain) {
+                 boolean localized, String sourceProject, TerrainDesign terrain, int schemaVersion) {
+    BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotation rotation, String modelHash,
+              List<Target> targets, Map<BlockPos, Target> byPosition, BuildSite.Box worldBounds, boolean lighting,
+              boolean localized, String sourceProject, TerrainDesign terrain) {
+        this(id, buildingId, version, origin, rotation, modelHash, targets, byPosition, worldBounds, lighting,
+                localized, sourceProject, terrain, PlanContract.SCHEMA_V1);
+    }
+
     static final List<String> WOOD_FAMILIES = List.of("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry");
     static final boolean LEGACY_EXECUTION = "1".equals(System.getenv("MC_AI_BUILDER_LEGACY_EXECUTOR"));
     private static final String QUARK_STAIR = "quark:red_shingles_stairs";
@@ -45,9 +54,17 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
             .thenComparing(target -> QUARK_STAIR.equals(ForgeRegistries.BLOCKS.getKey(target.state().getBlock()).toString()))
             .thenComparing(Target::world, BUILD_ORDER);
 
-    record Target(BlockPos local, BlockPos world, BlockState state, Item item, boolean replica) {
+    record Target(BlockPos local, BlockPos world, BlockState state, Item item, boolean replica, StepContract stepContract) {
+        Target {
+            stepContract = stepContract == null ? StepContract.DEFAULT : stepContract;
+        }
+
+        Target(BlockPos local, BlockPos world, BlockState state, Item item, boolean replica) {
+            this(local, world, state, item, replica, StepContract.DEFAULT);
+        }
+
         Target(BlockPos local, BlockPos world, BlockState state, Item item) {
-            this(local, world, state, item, false);
+            this(local, world, state, item, false, StepContract.DEFAULT);
         }
 
         boolean upper() {
@@ -131,6 +148,9 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
         }
         if (sourceProject != null) {
             value.addProperty("source_project", sourceProject);
+        }
+        if (schemaVersion > PlanContract.SCHEMA_V1) {
+            value.addProperty("plan_schema_version", schemaVersion);
         }
         return value;
     }
@@ -234,10 +254,15 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
     }
 
     static BuildPlan read(JsonObject data, BuildSite site, Set<Block> palette, boolean surveyed) {
-        if (Wire.integer(data.get("schema_version"), "schema_version") != 1
-                || !Wire.string(data.get("minecraft_version"), "minecraft_version").equals("1.20.1")
+        final int schema;
+        try {
+            schema = PlanContract.requireSupportedSchema(data);
+        } catch (IllegalArgumentException badSchema) {
+            throw Wire.invalid(badSchema.getMessage());
+        }
+        if (!Wire.string(data.get("minecraft_version"), "minecraft_version").equals("1.20.1")
                 || Wire.integer(data.get("data_version"), "data_version") != 3465) {
-            throw Wire.invalid("Expected plan schema 1 and Minecraft 1.20.1 data (3465)");
+            throw Wire.invalid("Expected plan schema 1 or 2 and Minecraft 1.20.1 data (3465)");
         }
         UUID id = id(data, "plan_id");
         String buildingId = Wire.string(data.get("building_id"), "building_id");
@@ -301,7 +326,13 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
                     && !itemId.toString().equals(Wire.string(declaredItem, "action.item_id")))) {
                 throw Wire.invalid("Incorrect or unsupported placement item at " + local.toShortString());
             }
-            Target target = new Target(local, world, state, item, replica);
+            final StepContract stepContract;
+            try {
+                stepContract = PlanContract.readStepContract(action, schema);
+            } catch (IllegalArgumentException badStep) {
+                throw Wire.invalid(badStep.getMessage());
+            }
+            Target target = new Target(local, world, state, item, replica, stepContract);
             targets.add(target);
             byPosition.put(world, target);
             JsonObject block = new JsonObject();
@@ -333,11 +364,11 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
             throw Wire.invalid("Model content hash does not match the supplied blocks");
         }
         return new BuildPlan(id, buildingId, version, origin, rotation, modelHash, List.copyOf(targets),
-
                 Map.copyOf(byPosition), bounds(byPosition.keySet()),
                 data.has("lighting") && data.get("lighting").getAsBoolean(),
                 data.has("localized") && data.get("localized").getAsBoolean(), project,
-                terrainDesign ? TerrainDesign.read(Wire.object(data.get("terrain"), "terrain"), site, origin, rotation, byPosition) : null);
+                terrainDesign ? TerrainDesign.read(Wire.object(data.get("terrain"), "terrain"), site, origin, rotation, byPosition) : null,
+                schema);
     }
 
     static UUID id(JsonObject data, String key) {

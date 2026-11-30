@@ -25,6 +25,8 @@ from src.construction.client import BridgeClient, BridgeError
 from src.construction.plan import make_plan
 from src.construction.review_preview import preview_review
 from src.core.building import Building, write_json
+from src.core.contracts import ChatActionButton, ChatActionEnvelope
+from src.renderers.revision_preview import resolve_render_mode
 from src.renderers.views import preview_for
 from src.architect import feedback, planning, surgical, survey, terrain_design
 from src.architect.telemetry import Trace, timed
@@ -74,7 +76,17 @@ class ArchitectClient(BridgeClient):
             body["design_review"] = design_review
         return self._call("architect/stage", body, timeout=max(self.timeout, 60))
 
-    def answer(self, request_id, message, *, review=False, control=None, visual=False, material_lines=()):
+    def answer(self, request_id, message=None, *, review=False, control=None, visual=False,
+               material_lines=(), chat_actions=(), envelope=None):
+        if envelope is not None:
+            parsed = ChatActionEnvelope.from_dict(envelope)
+            message = parsed.reply_text if message is None else message
+            if not material_lines and parsed.material_lines:
+                material_lines = parsed.material_lines
+            if not chat_actions and parsed.buttons:
+                chat_actions = parsed.buttons
+        if message is None:
+            raise ValueError("answer requires message or envelope.")
         body = {"request_id": request_id, "message": message}
         if review:
             body["review"] = True
@@ -83,7 +95,11 @@ class ArchitectClient(BridgeClient):
         if visual:
             body["visual_answer"] = True
         if material_lines:
-            body["material_lines"] = material_lines
+            body["material_lines"] = list(material_lines)
+        if chat_actions:
+            body["chat_actions"] = [ChatActionButton.from_dict(btn).to_dict() for btn in chat_actions]
+        if envelope is not None:
+            body["envelope"] = ChatActionEnvelope.from_dict(envelope).to_dict()
         return self._call("architect/answer", body)
 
     def preview_ready(self, plan_id, player_id, *, project=None):
@@ -307,7 +323,8 @@ def project_origin(model, context, rotation):
 
 class Runtime:
     def __init__(self, client, provider, store, instance, blender, *, render=preview_review, projects=None,
-                 project_render=render_project, share_observations=False, parallel_planning=False):
+                 project_render=render_project, share_observations=False, parallel_planning=False,
+                 render_mode: str | None = None):
         self.client = client
         self.provider = provider
         self.store = store
@@ -318,6 +335,7 @@ class Runtime:
         self.project_render = project_render
         self.share_observations = share_observations
         self.parallel_planning = parallel_planning
+        self.render_mode = render_mode
         self.observation_cache = Path(__file__).resolve().parents[2] / ".cache" / "observations" / store.root.parent.name
         self.preview_queue = Queue(maxsize=8)
         self.preview_lock = Lock()
@@ -767,10 +785,13 @@ class Runtime:
                 project = spec.get("project_name") if spec else None
                 if project is not None:
                     self.render_archived(plan_id, project, player_id)
-                elif self.blender is not None:
+                elif self.blender is not None or resolve_render_mode(self.render_mode) in ("skip", "mock"):
                     with self.trace.bind(plan_id=plan_id), timed("blender_review"):
                         if not (folder / "proposed.png").is_file():
-                            self.render(report_file, self.instance, folder, self.blender, multi_angle=True)
+                            kwargs = {"multi_angle": True}
+                            if self.render_mode is not None:
+                                kwargs["render_mode"] = self.render_mode
+                            self.render(report_file, self.instance, folder, self.blender, **kwargs)
                     if player_id is not None and (folder / "proposed.png").is_file():
                         self.client.preview_ready(plan_id, player_id)
             except Exception as error:
@@ -788,9 +809,12 @@ class Runtime:
                      == sha256(data.read_bytes()).hexdigest() and all((output / file).is_file() for file in preview.files))
         except (OSError, ValueError, AttributeError):
             ready = False
-        if not ready and self.blender is not None:
+        if not ready and (self.blender is not None or resolve_render_mode(self.render_mode) in ("skip", "mock")):
             with self.trace.bind(plan_id=plan_id), timed("blender_project"):
-                self.project_render(self.blender, data, output, name, quality="draft", instance=self.instance, timeout=300)
+                kwargs = {"quality": "draft", "instance": self.instance, "timeout": 300}
+                if self.render_mode is not None:
+                    kwargs["render_mode"] = self.render_mode
+                self.project_render(self.blender, data, output, name, **kwargs)
             ready = all((output / file).is_file() for file in preview.files)
         if ready and player_id is not None:
             self.client.preview_ready(plan_id, player_id, project={

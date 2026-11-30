@@ -18,6 +18,7 @@ from src.architect.telemetry import timed
 from src.construction.client import BridgeError
 from src.construction.plan import VANILLA_BLOCKS, make_plan
 from src.core.building import BlockState, write_json
+from src.renderers.revision_preview import resolve_render_mode
 
 IMAGES = ("proposed.png", "proposed-rear.png", "proposed-interior.png")
 ARTIFACTS = ("revision-review.blend", "current.png", *IMAGES)
@@ -420,11 +421,23 @@ def task_facts(folder):
         return {}
 
 
-def render(runtime, folder, field, mark, plan, report):
+def _runtime_render_mode(runtime) -> str | None:
+    value = getattr(runtime, "render_mode", None)
+    return value if isinstance(value, str) else None
+
+
+def render(runtime, folder, field, mark, plan, report, *, render_mode: str | None = None):
     report_file = folder / "review.json"
     write_json(report_file, {**report, "terrain_scene": scene_terrain(field, mark, plan, report)})
+    explicit_mode = render_mode if render_mode is not None else _runtime_render_mode(runtime)
+    mode = resolve_render_mode(explicit_mode)
+    kwargs = {"multi_angle": True}
+    if explicit_mode is not None:
+        kwargs["render_mode"] = mode
     with timed("blender_terrain"):
-        runtime.render(report_file, runtime.instance, folder, runtime.blender, multi_angle=True)
+        result = runtime.render(report_file, runtime.instance, folder, runtime.blender, **kwargs)
+    if isinstance(result, dict) and result.get("skipped"):
+        return ()
     required = ARTIFACTS if (folder / IMAGES[2]).is_file() else ARTIFACTS[:-1]
     if not all((folder / name).is_file() for name in required):
         raise DesignError("Blender 未完整生成双角度预览。")
@@ -455,7 +468,8 @@ def publish(runtime, request, spec, folder):
 
 
 def handle(runtime, request, message, prepared=None):
-    if runtime.blender is None or not hasattr(runtime.provider, "terrain_with_metrics"):
+    mode = resolve_render_mode(_runtime_render_mode(runtime))
+    if (runtime.blender is None and mode == "blender") or not hasattr(runtime.provider, "terrain_with_metrics"):
         raise DesignError("地形方案需要可用的 Blender 和真实 Codex 模型，完成视觉审阅后才可批准。")
     plan_id = runtime.proposal_id(request["request_id"])
     folder = runtime.store.directory(plan_id)
