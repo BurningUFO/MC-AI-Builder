@@ -20,6 +20,8 @@ record CopyProfile(UUID id, UUID owner, String playerName, int port, String toke
     static final String FOLDER = "bmc4-copy";
     static final String PROPERTY = "mcaibuilder.worldCopy";
     static final String MARKER = ".mcaibuilder-world-copy.json";
+    /** Managed copy folders under mc-test; mirrors tools/mc_paths.py COPY_PARENTS. */
+    static final Set<String> PARENTS = Set.of("runs", "user-saves", "world-copies");
 
     static boolean requested() {
         return System.getProperty(PROPERTY) != null;
@@ -30,11 +32,20 @@ record CopyProfile(UUID id, UUID owner, String playerName, int port, String toke
                 && Files.isRegularFile(root.resolve(MARKER), LinkOption.NOFOLLOW_LINKS);
     }
 
+    /** {@code <hex>}, {@code <hex>_<suffix>} or {@code <prefix>_<first 8 hex>}, as in tools/world_copy.py. */
+    static boolean nameMatches(String name, UUID id) {
+        String hex = id.toString().replace("-", "");
+        return name.equals(hex) || name.startsWith(hex + "_") || name.endsWith("_" + hex.substring(0, 8));
+    }
+
     static CopyProfile read(Path gameDirectory) throws IOException {
         Path game = gameDirectory.toAbsolutePath().normalize();
-        if (!game.toRealPath().equals(game) || game.getParent() == null
-                || !game.getParent().getFileName().toString().equals("world-copies")) {
-            throw new IOException("Expected the managed world-copies directory");
+        Path parent = game.getParent();
+        if (!game.toRealPath().equals(game) || parent == null || parent.getFileName() == null
+                || !PARENTS.contains(parent.getFileName().toString())
+                || parent.getParent() == null || parent.getParent().getFileName() == null
+                || !parent.getParent().getFileName().toString().equals("mc-test")) {
+            throw new IOException("Expected a managed copy directory under mc-test");
         }
         JsonObject marker = json(game.resolve(MARKER));
         JsonObject config = json(game.resolve("config").resolve("mcaibuilder-copy.json"));
@@ -47,7 +58,7 @@ record CopyProfile(UUID id, UUID owner, String playerName, int port, String toke
         Path world = game.resolve("saves").resolve(FOLDER);
         if (Wire.integer(marker.get("schema"), "schema") != 1
                 || !id.toString().equals(System.getProperty(PROPERTY))
-                || !id.toString().replace("-", "").equals(game.getFileName().toString())
+                || !nameMatches(game.getFileName().toString(), id)
                 || !id.equals(BuildPlan.id(config, "copy_id")) || !owner.equals(BuildPlan.id(config, "player_uuid"))
                 || !playerName.matches("[A-Za-z0-9_]{1,16}") || port < 1024 || port > 65535
                 || !token.matches("[a-f0-9]{64}") || !scoped.matches("[a-f0-9]{64}") || token.equals(scoped)

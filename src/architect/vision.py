@@ -54,7 +54,7 @@ def _observation_directory(config):
     instance = config.parent.parent
     test = ROOT / "mc-test"
     if (config.name != "mcaibuilder-architect.json" or config.parent.name != "config"
-            or instance.parent not in (test, test / "world-copies")
+            or instance.parent not in (test, test / "runs", test / "user-saves", test / "world-copies")
             or not ((instance / ".mcaibuilder-test").is_file() or
                     (instance / ".mcaibuilder-world-copy.json").is_file())):
         raise ValueError("Select the Architect configuration of an isolated Minecraft instance.")

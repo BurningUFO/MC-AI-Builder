@@ -13,11 +13,11 @@
 | E 过期和重放 | 重交旧计划返回 `plan_already_used`。用新计划 ID 提交旧版本返回 `stale_version`。恢复已归档任务返回 `job_not_found`。同一批准请求重复发送时仍指向原 V2 任务。 |
 | F 范围和终态 | 30 个目标的完整 ID、坐标和状态逐格匹配，已退出目标的位置为空气。扫描的 12,254 格非目标位置中包含批准范围外的一格边界 3,210 格，差异均为 0。 |
 
-[真实差异和版本哈希](../projects/m2_wall/change-example.json) · [逐步操作、事件、材料和终态](m2-evidence/minimal.json) · [游戏内完工](m2-evidence/wall-v2.png)
+[真实差异和版本哈希](../../projects/m2_wall/change-example.json) · [逐步操作、事件、材料和终态](m2-evidence/minimal.json) · [游戏内完工](m2-evidence/wall-v2.png)
 
 ## 三维审阅
 
-用真实世界的差异报告生成 Blender 场景。两个视角使用同一相机与坐标。绿框为补建、橙框为替换、红框为拆除、紫框为冲突。生成命令见 [运行说明](README.md#m2-施工中途修改)。
+用真实世界的差异报告生成 Blender 场景。两个视角使用同一相机与坐标。绿框为补建、橙框为替换、红框为拆除、紫框为冲突。生成命令见 [运行说明](../README.md#m2-施工中途修改)。
 
 | 现场 | 拟建 V2 |
 | --- | --- |

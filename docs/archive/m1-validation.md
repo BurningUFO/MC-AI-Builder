@@ -19,7 +19,7 @@
 
 ## M1 实现
 
-施工样例和常规项目共用 `Building`。Python 按层导出目标坐标、方块 ID、状态和物品 ID，并记录建筑版本、原点、局部边界、朝向及可选方块实体字段。服务端根据原点和朝向变换坐标，用 Minecraft 注册表补齐默认状态、旋转状态并计算世界边界。M1 使用原版单块放置，适用范围见 `BuildPlan.palette()`。[样例模型](../projects/m1_wall/building.json) · [施工计划](../projects/m1_wall/construction-plan.json)
+施工样例和常规项目共用 `Building`。Python 按层导出目标坐标、方块 ID、状态和物品 ID，并记录建筑版本、原点、局部边界、朝向及可选方块实体字段。服务端根据原点和朝向变换坐标，用 Minecraft 注册表补齐默认状态、旋转状态并计算世界边界。M1 使用原版单块放置，适用范围见 `BuildPlan.palette()`。[样例模型](../../projects/m1_wall/building.json) · [施工计划](../../projects/m1_wall/construction-plan.json)
 
 Bridge 保留真实的 `players:fake_player` 实体、库存和地面导航。NPC 用 Fake Players 的 `PossessionReconciler` 初始化库存状态，并在站位搜索中使用 `JobHelpers.canStandAt`。每次放置从该实体的位置检查实际视线、点击面、距离和目标状态。Forge 的 `FakePlayer` 以同一 UUID 和选定物品栈提供生存模式的 `ServerPlayer` 上下文，调用 `ServerPlayerGameMode.useItemOn`。真实物品交互的结果返回给可见 NPC 的库存。事件监听检查 `RightClickBlock` 和 `EntityPlaceEvent`，同时取消超出单个目标或状态不符的放置。
 

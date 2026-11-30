@@ -1,5 +1,7 @@
 """Create complete, separately managed copies of closed BMC4 singleplayer saves."""
 
+from argparse import ArgumentParser
+from datetime import datetime
 from hashlib import file_digest
 import json
 import os
@@ -11,11 +13,13 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import UUID, uuid4
 
 from src.core.building import write_json
+from tools import mc_paths
 from tools.m1_client import BRIDGE_JAR, LOCAL_PLAYER_ID, PLAYERS_JAR, TEST_ROOT
 from tools.save_nbt import saved_player
 
 
-COPIES = TEST_ROOT / "world-copies"
+# New copies are created as mc-test/runs/<YYYYMMDD-HHMM>_<tag>_<short id>/.
+COPIES = mc_paths.RUNS
 WORLD = "bmc4-copy"
 MARKER = ".mcaibuilder-world-copy.json"
 PACK_DIRS = ("config", "defaultconfigs", "configureddefaults", "data", "fancymenu_data",
@@ -91,33 +95,75 @@ def file_manifest(root: Path, *, world=False):
     return {"files": manifest, "directories": sorted(path.as_posix() for path in directories)}
 
 
-def copy_tree(source: Path, target: Path, *, world=False, config=False):
+def link_or_copy(source: Path, target: Path):
+    """Hard-link an immutable file on the same NTFS volume, else copy it. Returns True when linked."""
+    try:
+        os.link(source, target)
+        return True
+    except OSError:
+        shutil.copy2(source, target)
+        return False
+
+
+def copy_tree(source: Path, target: Path, *, world=False, config=False, hardlink_jars=False):
+    """Copy a tree file by file.
+
+    With ``hardlink_jars`` only top-level ``*.jar`` files (read-only mod archives) are hard-linked.
+    Nested files such as ``mods/.connector`` caches, configs, saves and logs are always independent copies.
+    """
     directories, files = inventory(source, world=world)
     target.mkdir(parents=True, exist_ok=True)
     for relative in directories:
         (target / relative).mkdir(parents=True, exist_ok=True)
+    linked_count = 0
     for relative in files:
         if config and relative.parts[0].startswith("mcaibuilder"):
             continue
-        shutil.copy2(source / relative, target / relative)
+        if hardlink_jars and len(relative.parts) == 1 and relative.suffix.lower() == ".jar":
+            linked_count += link_or_copy(source / relative, target / relative)
+        else:
+            shutil.copy2(source / relative, target / relative)
+    return linked_count
+
+
+def _real_folder(path: Path):
+    if (path.exists() or path.is_symlink()) and linked(path):
+        raise ValueError("世界副本必须保存在项目存档副本目录中。")
 
 
 def copy_root():
-    if TEST_ROOT.resolve() != TEST_ROOT.absolute() or (COPIES.exists() or COPIES.is_symlink()) and linked(COPIES):
+    """The folder that receives new copies (``mc-test/runs``)."""
+    if TEST_ROOT.resolve() != TEST_ROOT.absolute():
         raise ValueError("世界副本必须保存在项目存档副本目录中。")
+    _real_folder(COPIES)
     COPIES.mkdir(parents=True, exist_ok=True)
     return COPIES.resolve(strict=True)
 
 
+def copy_parents():
+    """Every folder whose direct children may be managed copies (runs, user-saves, legacy world-copies)."""
+    parents = [copy_root()]
+    for folder in mc_paths.COPY_PARENTS:
+        if folder.is_dir() and not linked(folder) and folder.resolve() not in parents:
+            parents.append(folder.resolve(strict=True))
+    return parents
+
+
+def name_matches(name: str, copy_id: str):
+    """A copy folder is ``<hex>``, ``<hex>_<suffix>`` or ``<prefix>_<first 8 hex>``."""
+    identity = UUID(copy_id).hex
+    return name == identity or name.startswith(identity + "_") or name.endswith("_" + identity[:8])
+
+
 def read_copy(game: Path):
-    root = copy_root()
-    if game.parent != root or linked(game) or game.resolve(strict=True) != game:
+    parents = copy_parents()
+    if game.parent not in parents or linked(game) or game.resolve(strict=True) != game:
         raise ValueError("只能启动已有的受管理世界副本。")
     marker = game / MARKER
     if not marker.is_file() or linked(marker):
         raise ValueError("该目录缺少有效的隔离副本标记。")
     record = json.loads(marker.read_text(encoding="utf-8"))
-    if record.get("schema") != 1 or UUID(record["copy_id"]).hex != game.name:
+    if record.get("schema") != 1 or not name_matches(game.name, record["copy_id"]):
         raise ValueError("副本目录与标记不一致。")
     UUID(record["player_uuid"])
     if not _NAME.fullmatch(record["player_name"]):
@@ -134,24 +180,60 @@ def read_copy(game: Path):
 
 def existing_copies():
     result = []
-    for folder in copy_root().iterdir():
-        if not (folder / MARKER).is_file():
-            continue
-        try:
-            result.append((folder, read_copy(folder)))
-        except (OSError, KeyError, TypeError, ValueError):
-            continue
+    for parent in copy_parents():
+        for folder in parent.iterdir():
+            if not (folder / MARKER).is_file():
+                continue
+            try:
+                result.append((folder, read_copy(folder)))
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
     return sorted(result, key=lambda pair: (pair[0] / MARKER).stat().st_mtime_ns, reverse=True)
 
 
-def create_copy(instance: Path, source: Path, *, terrain_fixture=False):
+def find_copy(identity: str):
+    """Locate a managed copy by its copy ID (32 hex digits) in any copy folder."""
+    identity = UUID(identity).hex
+    for parent in copy_parents():
+        for folder in parent.iterdir():
+            if folder.is_dir() and name_matches(folder.name, identity) and (folder / MARKER).is_file():
+                try:
+                    if UUID(read_copy(folder)["copy_id"]).hex == identity:
+                        return folder
+                except (OSError, KeyError, TypeError, ValueError):
+                    continue
+    raise ValueError("找不到这个世界副本。请在「选择世界」中重新选取。")
+
+
+def activate_run(game: Path, *, purpose="", scripts=()):
+    """Record ``game`` as the active run in mc-test/CURRENT_RUN.md and mc-test/latest (best effort)."""
+    try:
+        record = json.loads((game / MARKER).read_text(encoding="utf-8")) if (game / MARKER).is_file() else {}
+    except (OSError, ValueError):
+        record = {}
+    return mc_paths.mark_current_run(game, purpose=purpose, scripts=scripts, record=record,
+                                     world=f"saves/{WORLD}" if record else "")
+
+
+def _terrain_parent(instance: Path):
+    return instance.parent in mc_paths.resolved(mc_paths.TERRAIN_SOURCE_PARENTS)
+
+
+def _same_volume(first: Path, second: Path):
+    try:
+        return os.stat(first).st_dev == os.stat(second).st_dev
+    except OSError:
+        return False
+
+
+def create_copy(instance: Path, source: Path, *, terrain_fixture=False, tag=None, purpose=""):
     instance = instance.resolve(strict=True)
     if linked(source) or source.resolve(strict=True).parent != (instance / "saves").resolve(strict=True):
         raise ValueError("请选择这个 BMC4 实例 saves 文件夹中的世界。")
     source = source.resolve(strict=True)
     if source.is_relative_to(TEST_ROOT.resolve()):
         marker = instance / ".mcaibuilder-test"
-        if (not terrain_fixture or instance.parent != TEST_ROOT.resolve()
+        if (not terrain_fixture or not _terrain_parent(instance)
                 or not instance.name.startswith("m6-terrain-source-")
                 or source.name != "m1-construction" or not marker.is_file() or linked(marker)):
             raise ValueError("请选择原始 BMC4 单人存档。")
@@ -161,7 +243,9 @@ def create_copy(instance: Path, source: Path, *, terrain_fixture=False):
         raise ValueError("所选 Forge 实例缺少启用的 BMC4 模组。")
     root = copy_root()
     identity = uuid4()
-    game = root / identity.hex
+    created = datetime.now().astimezone()
+    tag = mc_paths.slug(tag or source.name)
+    game = root / mc_paths.run_name(tag, identity.hex, created)
     with TemporaryDirectory(prefix=".pending-", dir=root) as temporary:
         staged = Path(temporary) / "instance"
         if terrain_fixture:
@@ -174,12 +258,13 @@ def create_copy(instance: Path, source: Path, *, terrain_fixture=False):
         before = file_manifest(source, world=True)
         mods = file_manifest(instance / "mods")
         required = sum((source / name).stat().st_size for name in before["files"])
-        required += sum((instance / "mods" / name).stat().st_size for name in mods["files"])
+        if not _same_volume(instance / "mods", root):
+            required += sum((instance / "mods" / name).stat().st_size for name in mods["files"])
         if shutil.disk_usage(root).free < required + 1024 ** 3:
             raise ValueError("D 盘空间不足，需为副本和后续世界存档预留空间。")
         world = staged / "saves" / WORLD
         copy_tree(source, world, world=True)
-        copy_tree(instance / "mods", staged / "mods")
+        linked_jars = copy_tree(instance / "mods", staged / "mods", hardlink_jars=True)
         if (file_manifest(world, world=True) != before or file_manifest(source, world=True) != before
                 or file_manifest(staged / "mods") != mods or file_manifest(instance / "mods") != mods):
             raise ValueError("复制期间文件发生变化，请关闭原游戏后重试。")
@@ -193,12 +278,17 @@ def create_copy(instance: Path, source: Path, *, terrain_fixture=False):
                 '"Metrics Endpoint URL" = ""\n"Pack ID" = ""\n"Update Rate" = 30\n', encoding="utf-8")
         if (instance / "options.txt").is_file() and not linked(instance / "options.txt"):
             shutil.copyfile(instance / "options.txt", staged / "options.txt")
-        write_json(staged / MARKER, {"schema": 1, "copy_id": str(identity), "source_label": source.name,
-                                     "source_world": str(source), "source_instance": str(instance),
-                                     "player_uuid": str(player_id), "player_name": player_name,
-                                     "enabled_jars": sum("/" not in name and name.lower().endswith(".jar") for name in mods["files"])})
+        record = {"schema": 1, "copy_id": str(identity), "source_label": source.name,
+                  "source_world": str(source), "source_instance": str(instance),
+                  "player_uuid": str(player_id), "player_name": player_name,
+                  "enabled_jars": sum("/" not in name and name.lower().endswith(".jar") for name in mods["files"]),
+                  "created_at": created.isoformat(timespec="seconds"), "tag": tag,
+                  "purpose": purpose or ("synthetic terrain fixture" if terrain_fixture else "player world copy"),
+                  "directory": game.name, "hardlinked_jars": linked_jars}
+        write_json(staged / MARKER, record)
         write_json(staged / "copy-integrity.json", {"world": before, "mods": mods}, compact=True)
         staged.rename(game)
+    activate_run(game, purpose=record["purpose"])
     return game
 
 
@@ -254,3 +344,27 @@ def configure_copy(game: Path, port: int):
         raise ValueError("副本 Runtime 配置不能使用链接。")
     write_json(scoped, {"port": port, "token": settings["architect_token"]})
     return record, config
+
+
+def main():
+    parser = ArgumentParser(description="Inspect managed world copies and mark the active run.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="list managed copies in mc-test/runs and mc-test/user-saves")
+    activate = commands.add_parser("activate", help="write mc-test/CURRENT_RUN.md and refresh mc-test/latest")
+    activate.add_argument("game", type=Path)
+    activate.add_argument("--purpose", default="")
+    activate.add_argument("--script", action="append", default=[], help="related script (repeatable)")
+    args = parser.parse_args()
+    if args.command == "list":
+        for folder, record in existing_copies():
+            print(f"{UUID(record['copy_id']).hex}  {record.get('tag', '-'):<16} {folder}")
+        return 0
+    game = args.game.resolve(strict=True)
+    read_copy(game)
+    activate_run(game, purpose=args.purpose, scripts=args.script)
+    print(mc_paths.CURRENT_RUN.read_text(encoding="utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

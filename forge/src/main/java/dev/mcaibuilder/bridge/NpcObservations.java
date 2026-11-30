@@ -81,7 +81,8 @@ final class NpcObservations implements AutoCloseable {
         if (!copy && !Boolean.getBoolean("mcaibuilder.localTest")) {
             return null;
         }
-        if (copy && tests.getFileName().toString().equals("world-copies")) {
+        if (copy ? CopyProfile.PARENTS.contains(tests.getFileName().toString())
+                : tests.getFileName().toString().equals("runs")) {
             tests = tests.getParent();
         }
         Path marker = instance.resolve(copy ? CopyProfile.MARKER : ".mcaibuilder-test");

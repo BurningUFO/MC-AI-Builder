@@ -18,6 +18,7 @@ from tests.m5_b_smoke import fixture, fmt, give_stock, halo, scope
 from tests.m6_a_smoke import stop
 from tools.m1_client import LOCAL_PLAYER_ID, TEST_ROOT, launch_client
 from tools.mcai_launcher import SETUP, find_setup, read_object
+from tools.mc_paths import TERRAIN_SOURCE_PARENTS, resolved
 from tools.world_copy import file_manifest, read_copy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -205,7 +206,7 @@ def check_denials(run):
 def synthetic_copy(game):
     record = read_copy(game)
     original = Path(record["source_instance"])
-    require(original.parent == TEST_ROOT.resolve() and original.name.startswith("m6-terrain-source-")
+    require(original.parent in resolved(TERRAIN_SOURCE_PARENTS) and original.name.startswith("m6-terrain-source-")
             and record["player_name"] == "BuilderTester" and UUID(record["player_uuid"]) == UUID(LOCAL_PLAYER_ID),
             "The external-image test accepts only a generated synthetic copy")
     return record

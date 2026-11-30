@@ -6,10 +6,10 @@
 | --- | --- | --- |
 | 中世纪住宅 | [工程](../../projects/medieval_house) | [正面](medieval_house/01-front.png) · [首层](medieval_house/03-ground-floor.png) |
 | 附魔图书馆 | [工程](../../projects/enchanting_library) | [外观](enchanting_library/01-front.png) · [室内](enchanting_library/04-interior.png) |
-| 仓库拱桥 | [工程](../../projects/warehouse_bridge) | [整体](warehouse_bridge/01-overview.png) · [结构](../warehouse-bridge.md) |
-| 仓库平桥 | [工程](../../projects/warehouse_flat_bridge) | [整体](warehouse_flat_bridge/01-overview.png) · [结构](../warehouse-flat-bridge.md) |
+| 仓库拱桥 | [工程](../../projects/warehouse_bridge) | [整体](warehouse_bridge/01-overview.png) · [结构](../archive/warehouse-bridge.md) |
+| 仓库平桥 | [工程](../../projects/warehouse_flat_bridge) | [整体](warehouse_flat_bridge/01-overview.png) · [结构](../archive/warehouse-flat-bridge.md) |
 | 云杉山墙小屋 | [工程](../../projects/custom_cabin_43b783918bdc52eeb3381e85ebbf8f26) | [入口](custom_cabin_43b783918bdc52eeb3381e85ebbf8f26/01-front.png) |
-| 五阶坡·双栖梁宅 | [施工审阅版蓝图](../../projects/custom_voxel_9723d278e7735c83a4e3c5b504e58d5d/building.json) | [审阅过程版本一](../../projects/custom_voxel_3afdfc98d9a55d2198e657e90df9e5c8/building.json) · [审阅过程版本二](../../projects/custom_voxel_6a6e3e9341a85e4a890383498901ce18/building.json) · [M10 记录](../m10-evidence.json) |
+| 五阶坡·双栖梁宅 | [施工审阅版蓝图](../../projects/custom_voxel_9723d278e7735c83a4e3c5b504e58d5d/building.json) | [审阅过程版本一](../../projects/custom_voxel_3afdfc98d9a55d2198e657e90df9e5c8/building.json) · [审阅过程版本二](../../projects/custom_voxel_6a6e3e9341a85e4a890383498901ce18/building.json) · [M10 记录](../archive/m10-evidence.json) |
 | 余烬门 | [工程](../../projects/ember_gate) | [外观](ember_gate/01-perspective.png) · [立面](ember_gate/02-elevation.png) · [早期渲染研究](../../projects/ember_gate/versions/render-study) |
 | 青穗塔 | [工程](../../projects/grain_tower) | [外观](grain_tower/01-perspective.png) · [种植层](grain_tower/03-growing-floor.png) · [早期渲染研究](../../projects/grain_tower/versions/render-study) |
 | 霞晶塔 | [工程](../../projects/crystal_tower) | [外观](crystal_tower/01-perspective.png) · [种植层](crystal_tower/03-growing-floor.png) · [早期渲染研究](../../projects/crystal_tower/versions/render-study) |

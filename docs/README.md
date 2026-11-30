@@ -32,7 +32,7 @@ $submitted = & $py -B -m src.construction submit .\projects\m1_wall\construction
 $job = $submitted.job.job_id
 & $py -B -m src.construction pause $job
 & $py -B -m src.construction resume $job
-& $py -B -m src.construction progress --output .\mc-test\forge-client\wall-result.json
+& $py -B -m src.construction progress --output .\mc-test\runs\forge-client\wall-result.json
 ~~~
 
 若要取消运行中的任务，执行 `& $py -B -m src.construction cancel $job`。再次体验时可把同一模型导出到空闲位置，例如 `(18, -60, 6)`。每次导出生成新的计划 ID。
@@ -40,11 +40,11 @@ $job = $submitted.job.job_id
 ~~~powershell
 & $py -B -m src.construction export .\projects\m1_wall\building.json `
   --building-id m1_wall --version 1 --origin 18 -60 6 --rotation 90 `
-  --output .\mc-test\forge-client\next-wall.json
-& $py -B -m src.construction submit .\mc-test\forge-client\next-wall.json
+  --output .\mc-test\runs\forge-client\next-wall.json
+& $py -B -m src.construction submit .\mc-test\runs\forge-client\next-wall.json
 ~~~
 
-Bridge 在配置指定的世界启用，使用本机 `127.0.0.1` 和独立实例生成的访问令牌。配置同时限定 Overworld 施工范围及 NPC 出生点。用 `--config` 连接自定义测试实例时，把参数放在子命令前。详见[执行验证报告](m1-validation.md)与 [M2 任务规划](m2-plan.md)。
+Bridge 在配置指定的世界启用，使用本机 `127.0.0.1` 和独立实例生成的访问令牌。配置同时限定 Overworld 施工范围及 NPC 出生点。用 `--config` 连接自定义测试实例时，把参数放在子命令前。详见[执行验证报告](archive/m1-validation.md)与 [M2 任务规划](archive/m2-plan.md)。
 
 ## M2 施工中途修改
 
@@ -65,7 +65,7 @@ BMC4 的首次读档可能出现 BCLib Guardian 提示。只在该测试客户�
 
 ~~~powershell
 $py = '.\.venv\Scripts\python.exe'
-$sample = '.\mc-test\forge-client\m2-wall'
+$sample = '.\mc-test\runs\forge-client\m2-wall'
 $changeFile = Join-Path $sample 'change.json'
 & $py -B -m src.construction m2-demo --directory $sample
 $built = & $py -B -m src.construction submit (Join-Path $sample 'v1\construction-plan.json') | ConvertFrom-Json
@@ -89,13 +89,13 @@ $review.counts
 
 同一施工点的候选保留建筑 ID、原点与朝向，版本号递增。样例位置已经使用过时，换用还空闲的位置或新开独立测试世界。M2 支持当前原版方块白名单与干燥楼梯、台阶状态。拆除需要 NPC 的施工记录证明该块由它建造。
 
-正常重开同一世界后，Bridge 检查施工记录、现场、原 NPC 和库存。`progress` 展示 `recovery`，确认检查通过后用 `resume <当前任务 ID>` 继续。遇到未确认交互或世界、库存与记录不符时任务保持停止，记录可供核对。验收与证据见 [M2 验证](m2-validation.md)。
+正常重开同一世界后，Bridge 检查施工记录、现场、原 NPC 和库存。`progress` 展示 `recovery`，确认检查通过后用 `resume <当前任务 ID>` 继续。遇到未确认交互或世界、库存与记录不符时任务保持停止，记录可供核对。验收与证据见 [M2 验证](archive/m2-validation.md)。
 
 ## 游戏内建筑师
 
-M3 使用独立 Python Runtime 处理 `/architect` 需求，通过 Forge 审阅与批准，再沿用 M2 执行。启动、模型配置和测试命令见 [M3 游戏内建筑师](m3-guide.md)。
+M3 使用独立 Python Runtime 处理 `/architect` 需求，通过 Forge 审阅与批准，再沿用 M2 执行。启动、模型配置和测试命令见 [M3 游戏内建筑师](archive/m3-guide.md)。
 
-M4 的生存施工、玩家供料和 BMC4 范围见 [启动与演示](m4-guide.md) 和 [实际验收](m4-validation.md)。
+M4 的生存施工、玩家供料和 BMC4 范围见 [启动与演示](archive/m4-guide.md) 和 [实际验收](archive/m4-validation.md)。
 
 ## 在 PowerShell 中运行
 
@@ -147,7 +147,7 @@ $python = '.\.venv\Scripts\python.exe'
 ├─ previews\       Blender 场景和 PNG
 ├─ assets\         从本地 JAR 提取的贴图
 ├─ forge\          Forge Bridge 源码和构建产物
-├─ mc-test\        独立游戏实例、运行依赖与验收日志
+├─ mc-test\        base\ 标准 BMC4 底座与运行库；runs\ 各次测试与世界副本；user-saves\ 个人存档副本；CURRENT_RUN.md 指向活跃现场
 ├─ tests\          结构与资源解析测试
 ├─ tools\          Blender Portable 及安装记录
 ├─ .venv\          项目 Python 虚拟环境
@@ -193,6 +193,6 @@ $instance = '<PCL 的 BMC4 版本目录>'
 
 ## 教堂仓库引桥
 
-[三孔石拱桥的尺寸、搭建说明和模型](warehouse-bridge.md)。
+[三孔石拱桥的尺寸、搭建说明和模型](archive/warehouse-bridge.md)。
 
-[单层平桥的尺寸、支柱和搭建顺序](warehouse-flat-bridge.md)。
+[单层平桥的尺寸、支柱和搭建顺序](archive/warehouse-flat-bridge.md)。

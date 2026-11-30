@@ -10,7 +10,7 @@
 
 启动器识别当前项目的 `.venv`、Java 17 JDK、Forge 1.20.1（47.4.20）版本目录与 Blender。路径缺失时点 **设置**，选择 JDK 文件夹、包含版本 JSON 和 JAR 的 Forge 版本文件夹，以及 `blender.exe`。保存后点 **启动 / 重连**。路径保存在项目的本地缓存中。
 
-- 从空仓库安装时，请先在项目目录准备 Python 3.13 虚拟环境、安装 `requirements-codex.txt`，并按首次构建说明用 `tools/m1.ps1 Build` 获取 Forge 和 Fake Players 依赖。日常启动只在源码内容或 Bridge JAR 变化时重建。 [首次构建与 Blender 安装](README.md)
+- 从空仓库安装时，请先在项目目录准备 Python 3.13 虚拟环境、安装 `requirements-codex.txt`，并按首次构建说明用 `tools/m1.ps1 Build` 获取 Forge 和 Fake Players 依赖。日常启动只在源码内容或 Bridge JAR 变化时重建。 [首次构建与 Blender 安装](../README.md)
 - 若检测到通过本地验收的 BMC4 隔离环境，启动器复用其 387 个模组和默认配置，在 `mc-test` 下打开专用练习世界。找不到该来源时打开最小 Forge 练习世界。默认练习世界使用预置材料。可在 **设置** 选择下次使用独立的生存供料世界，再按 M4 流程授权箱子。 [生存供料操作](m4-guide.md)
 - BMC4 首次加载可能要几分钟。若出现 Guardian 提示，可保留备份选项并选择 **Proceed**。图形界面会在进入世界后继续等待 Bridge 和 Agent 心跳。
 

@@ -13,14 +13,14 @@ from zipfile import ZipFile
 from uuid import UUID
 
 from src.core.building import write_json
+from tools.mc_paths import CLIENT_RUNTIME, ROOT, RUNS, TEST_ROOT
 
 
-ROOT = Path(__file__).resolve().parents[1]
-TEST_ROOT = ROOT / "mc-test"
 CACHE = ROOT / ".cache" / "m1"
-RUNTIME = TEST_ROOT / "client-runtime"
-DEFAULT_GAME = TEST_ROOT / "forge-client"
-ARCHITECT_GAME = TEST_ROOT / "architect-client"
+RUNTIME = CLIENT_RUNTIME
+DEFAULT_GAME = RUNS / "forge-client"
+ARCHITECT_GAME = RUNS / "architect-client"
+SURVIVAL_GAME = RUNS / "survival-client"
 LOCAL_PLAYER_ID = "db93c9a066974dccaf0c8621d028855e"
 WORLD_NAME = "M1 Construction Lab"
 FORGE = "1.20.1-47.4.20"
@@ -312,7 +312,7 @@ def main() -> int:
     pack = args.bmc4_pack.resolve() if args.bmc4_pack else None
     if pack and (not pack.is_relative_to(TEST_ROOT.resolve()) or not (pack / ".mcaibuilder-test").is_file()):
         parser.error("--bmc4-pack must be an existing marked isolated test client")
-    game = args.game or (TEST_ROOT / "survival-client" if args.survival
+    game = args.game or (SURVIVAL_GAME if args.survival
                          else ARCHITECT_GAME if args.architect else DEFAULT_GAME)
     child = launch_client(args.java_home, args.source_instance, game, args.port, architect=args.architect,
                           survival=args.survival, bmc4=pack is not None, pack_source=pack)

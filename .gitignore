@@ -36,3 +36,12 @@ Thumbs.db
 architect-previews/
 mcaibuilder-architect.json
 mcaibuilder.json
+
+# Workspace hygiene (see AGENTS.md)
+/.local-ref/
+/projects/custom_voxel_*/
+/projects/custom_cabin_*/
+*-diff.json
+walk-*.json
+# Rescued live acceptance scripts stay tracked.
+!/tests/live/

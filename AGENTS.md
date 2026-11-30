@@ -12,3 +12,11 @@
 复刻局部时，可用构件外的固定参照物或较早施工阶段露出的定位块定相机，预留几个点复核。偏心裁图用镜头平移保持观察方向。用同一机位的施工序列判断先后遮挡，在 Blender 按相同进度隐藏后加部件。独立 Critic 指出偏差时，记下原图坐标或截面，复验时回到同一位置量取，并从另一个方向检查修改有没有遮住本该露出的结构。
 
 细化有辨识度的局部时，先看主体、托件、饰面的数量、厚度和接合位置。用 `materials --state` 核对 BMC4 实际模型，按需在 `design.py` 搭一个组合，用近景或剖面验证。创作可先试一个代表性构件，确认它在正常视距仍清楚再推广。复刻按原像素裁图，分别观察搭建阶段，证据不足时记录采用的状态及推断依据。
+
+## Workspace Hygiene Rules
+
+- 不在 `.cache/` 或 `mc-test/` 中新建 `.py`、`.ps1` 脚本。可复用的实测与排障脚本放 `tests/live/`，路径统一经 `tests/live/live_paths.py` 或 `tools/mc_paths.py` 从仓库根定位。
+- `mc-test/` 只保留 `base/`（唯一标准 BMC4 底座、运行库、地形源）、`runs/`、`user-saves/`、`CURRENT_RUN.md` 和 `latest`。新的测试与世界副本一律进 `mc-test/runs/<YYYYMMDD-HHMM>_<tag>_<短ID>/`，创建或切换后更新 `CURRENT_RUN.md`（`python -m tools.world_copy activate <目录>`）。
+- 运行期自动生成的哈希工程（`custom_voxel_*`、`custom_cabin_*`）不提交；确认为正式作品后改为语义化工程名再归档到 `projects/`。
+- 大体积过程 diff JSON（`*-diff.json`）与 `walk-*.json` 默认不进 Git；需要作为证据时只保留摘要或在项目 README 中说明复现方法。
+- 不删除可疑冗余，先同盘移动到 `mc-test/_quarantine_to_delete/`（保持相对路径），由用户验收后清空。

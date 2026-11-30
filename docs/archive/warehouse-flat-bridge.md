@@ -27,8 +27,8 @@
 ## 文件
 
 - 本地生成的 Blender 场景位于 `previews/warehouse_flat_bridge/warehouse-flat-bridge.blend`。
-- [水面总览](previews/warehouse_flat_bridge/01-overview.png) · [桥头视角](previews/warehouse_flat_bridge/02-approach.png) · [支柱侧视](previews/warehouse_flat_bridge/03-supports.png) · [桥面平面](previews/warehouse_flat_bridge/04-deck-plan.png) · [带方块图例的平面放样图](previews/warehouse_flat_bridge/bridge-plan-with-legend.png)
-- [材料和数量](../projects/warehouse_flat_bridge/materials.csv) · [逐块坐标和状态](../projects/warehouse_flat_bridge/building.json)
+- [水面总览](../previews/warehouse_flat_bridge/01-overview.png) · [桥头视角](../previews/warehouse_flat_bridge/02-approach.png) · [支柱侧视](../previews/warehouse_flat_bridge/03-supports.png) · [桥面平面](../previews/warehouse_flat_bridge/04-deck-plan.png) · [带方块图例的平面放样图](../previews/warehouse_flat_bridge/bridge-plan-with-legend.png)
+- [材料和数量](../../projects/warehouse_flat_bridge/materials.csv) · [逐块坐标和状态](../../projects/warehouse_flat_bridge/building.json)
 
 在仓库根目录用 PowerShell 重建样例。
 

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +14,21 @@ from src.construction.revisions import export_revision_demo
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG = ROOT / "mc-test" / "forge-client" / "config" / "mcaibuilder.json"
+TEST_ROOT = ROOT / "mc-test"
+
+
+def default_config(test_root: Path = TEST_ROOT, environ=None) -> Path:
+    """Bridge config of the active run: $MC_AI_BUILDER_CONFIG, then mc-test/latest, then the M1 test client."""
+    environ = os.environ if environ is None else environ
+    if environ.get("MC_AI_BUILDER_CONFIG"):
+        return Path(environ["MC_AI_BUILDER_CONFIG"])
+    candidates = (test_root / "latest" / "config" / "mcaibuilder-copy.json",
+                  test_root / "latest" / "config" / "mcaibuilder.json",
+                  test_root / "runs" / "forge-client" / "config" / "mcaibuilder.json")
+    return next((path for path in candidates if path.is_file()), candidates[-1])
+
+
+DEFAULT_CONFIG = default_config()
 
 
 def main() -> int:

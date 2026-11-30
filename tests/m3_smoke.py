@@ -349,7 +349,7 @@ def main():
         try:
             HttpProvider.from_environment(45)
         except ValueError:
-            parser.error("M3Live requires MC_ARCHITECT_MODEL and a configured provider. See docs/m3-guide.md.")
+            parser.error("M3Live requires MC_ARCHITECT_MODEL and a configured provider. See docs/archive/m3-guide.md.")
     family = "m3-live-runs" if args.live_model else "m3-bmc4-runs" if args.bmc4 else "m3-runs"
     directory = TEST_ROOT / family
     directory.mkdir(parents=True, exist_ok=True)

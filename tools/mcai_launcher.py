@@ -13,7 +13,7 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic, sleep
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zipfile import BadZipFile, ZipFile
 
 from src.architect.codex_budget import (
@@ -26,7 +26,8 @@ from src.architect.diagnostics import diagnose
 from src.construction.client import BridgeClient, BridgeError
 from src.core.building import write_json
 from tools.m1_client import BRIDGE_JAR, PLAYERS_HASH, PLAYERS_JAR, ROOT, TEST_ROOT, launch_client
-from tools.world_copy import MARKER, copy_root, create_copy, existing_copies, read_copy, world_choices
+from tools.mc_paths import BMC4_PACK, RUNS, mark_current_run
+from tools.world_copy import MARKER, activate_run, create_copy, existing_copies, find_copy, read_copy, world_choices
 
 
 HOME = ROOT / ".cache" / "m5-launcher"
@@ -110,23 +111,24 @@ def forge_profile(path):
             and (path / (path.name + ".jar")).is_file())
 
 
-def isolated_pack():
-    for family in ("m4-bmc4-runs", "m3-bmc4-runs"):
-        for run in sorted((TEST_ROOT / family).glob("*"), reverse=True):
-            acceptance = read_object(run / "acceptance.json")
-            if (acceptance.get("passed") is True and acceptance.get("bmc4_mod_jars") == 387
-                    and run.resolve().is_relative_to(TEST_ROOT.resolve())
-                    and (run / ".mcaibuilder-test").is_file()
-                    and len(list((run / "mods").glob("*.jar"))) == 389):
-                return run
+def isolated_pack(pack=None):
+    """The single standard 389-JAR BMC4 base in ``mc-test/base/bmc4-pack`` (387 pack mods + Bridge + Fake Players)."""
+    run = Path(pack or BMC4_PACK)
+    acceptance = read_object(run / "acceptance.json")
+    if (run.is_dir() and acceptance.get("passed") is True and acceptance.get("bmc4_mod_jars") == 387
+            and run.resolve().is_relative_to(TEST_ROOT.resolve())
+            and (run / ".mcaibuilder-test").is_file()
+            and len(list((run / "mods").glob("*.jar"))) == 389):
+        return run
     return None
 
 
 def local_game(name):
-    root = TEST_ROOT.resolve()
+    """Isolated practice and fixture instances live directly in ``mc-test/runs``."""
+    root = RUNS.resolve() if RUNS.is_dir() else RUNS.absolute()
     game = (root / name).resolve()
-    if game.parent != root or game.name != name:
-        raise ValueError("练习世界必须位于项目 mc-test 的指定独立目录。")
+    if game.parent != root or game.name != name or not game.is_relative_to(TEST_ROOT.resolve()):
+        raise ValueError("练习世界必须位于项目 mc-test/runs 的指定独立目录。")
     return game
 
 
@@ -354,6 +356,10 @@ class Launcher:
         stop = self.game_dir / ".mcaibuilder-stop"
         if copy or (self.game_dir / ".mcaibuilder-test").is_file():
             stop.unlink(missing_ok=True)
+        if copy:
+            activate_run(self.game_dir, purpose=self.world_label, scripts=("tools/mcai_launcher.py",))
+        else:
+            mark_current_run(self.game_dir, purpose=self.world_label, scripts=("tools/mcai_launcher.py",), world="")
         self.publish("starting", f"正在启动 {self.state['pack']}。首次加载可能需要几分钟。")
         self.game = launch_client(self.environ["java"], self.environ["instance"], self.game_dir, self.port,
                                   architect=True, bmc4=bool(pack or copy), pack_source=pack, survival=survival,
@@ -373,7 +379,7 @@ class Launcher:
             return None
         if not re.fullmatch(r"[a-f0-9]{32}", identity):
             raise ValueError("请在「选择世界」中选取已核验的副本。")
-        game = copy_root() / identity
+        game = find_copy(identity)
         return game, read_copy(game)
 
     def choose_world(self, selection, path=None):
@@ -386,7 +392,7 @@ class Launcher:
             selection = "copy"
         if selection == "copy":
             record = read_copy(path)
-            self.settings = {**self.settings, "world_mode": "copy", "world_copy": path.name}
+            self.settings = {**self.settings, "world_mode": "copy", "world_copy": UUID(record["copy_id"]).hex}
             self.world_label = f"已选副本 · {record['source_label']} · D 盘隔离"
         else:
             self.settings = {**self.settings, "world_mode": "practice"}
@@ -671,7 +677,7 @@ def window(app):
         ttk.Label(panel, text="真实世界副本会完整复制到 D 盘。请先关闭源世界。").pack(anchor="w")
         choices = [("隔离练习世界", "practice", None)]
         try:
-            choices.extend((f"已有副本 · {marker['source_label']} · {path.name[:8]}", "copy", path)
+            choices.extend((f"已有副本 · {marker['source_label']} · {path.name[:40]}", "copy", path)
                            for path, marker in existing_copies())
             instance = find_setup(app.settings)["instance"]
             choices.extend((f"复制 BMC4 存档 · {path.name}", "new_copy", path)

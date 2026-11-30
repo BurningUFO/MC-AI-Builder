@@ -52,8 +52,8 @@ X    0      1      2      3      4      5      6      7      8
 ## 文件和用料
 
 - 本地生成的 Blender 场景位于 `previews/warehouse_bridge/warehouse-bridge.blend`。
-- [设计总览](previews/warehouse_bridge/01-overview.png) · [桥头视角](previews/warehouse_bridge/02-approach.png) · [三孔侧视](previews/warehouse_bridge/03-arches.png) · [桥面平面](previews/warehouse_bridge/04-deck-plan.png)
-- [材料和数量](../projects/warehouse_bridge/materials.csv) · [逐块坐标和状态](../projects/warehouse_bridge/building.json)
+- [设计总览](../previews/warehouse_bridge/01-overview.png) · [桥头视角](../previews/warehouse_bridge/02-approach.png) · [三孔侧视](../previews/warehouse_bridge/03-arches.png) · [桥面平面](../previews/warehouse_bridge/04-deck-plan.png)
+- [材料和数量](../../projects/warehouse_bridge/materials.csv) · [逐块坐标和状态](../../projects/warehouse_bridge/building.json)
 
 模型使用本机 BMC4 的 Quark 页岩砖系、磨制页岩和方解石砖墙，以及原版的平滑石英、磨制闪长岩、石英砖、石英柱和灵魂灯笼。Blender 的水面用来示意拱孔和倒影。
 
