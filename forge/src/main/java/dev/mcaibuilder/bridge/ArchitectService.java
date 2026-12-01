@@ -5,8 +5,10 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import dev.mcaibuilder.bridge.contracts.BuildPhase;
 import dev.mcaibuilder.bridge.contracts.ChatActionButton;
 import dev.mcaibuilder.bridge.contracts.ChatActionEnvelope;
+import dev.mcaibuilder.bridge.contracts.ContractWire;
 import dev.mcaibuilder.bridge.contracts.WorldDigest;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -66,7 +68,7 @@ final class ArchitectService {
 
     private static final class Request {
         final UUID id = UUID.randomUUID();
-        final long expires;
+        long expires;
         final long started = BuildPerformance.clock();
         final JsonObject input;
         final UUID siteJob;
@@ -282,8 +284,8 @@ final class ArchitectService {
             throw Wire.conflict("survey_requires_copy", "主动观察需要使用获准的世界副本。");
         }
         String input = message.strip();
-        if (input.isEmpty() || input.length() > 240) {
-            throw Wire.invalid("请输入 1–240 个字符的建筑需求。");
+        if (input.isEmpty() || input.length() > 600 || input.codePoints().anyMatch(Character::isISOControl)) {
+            throw Wire.invalid("请输入 1–600 个字符的建筑需求。");
         }
         Session session = sessions.computeIfAbsent(player.getUUID(), ignored -> new Session());
         String reply = chatReply(input);
@@ -427,14 +429,242 @@ final class ArchitectService {
         session.request = new Request(context, currentJob());
     }
 
+    private static final List<String> FURNISHING_HINTS = List.of(
+            "bookshelf", "chair", "table", "bench", "stool", "desk", "shelf", "shelves", "counter",
+            "cupboard", "drawer", "cabinet", "couch", "sofa", "bed", "carpet", "rug", "banner",
+            "painting", "item_frame", "flower_pot", "potted_", "candle", "chandelier", "cushion",
+            "curtain", "trophy", "statue", "lectern", "jukebox", "note_block", "bell", "armor_stand", "hanging_sign"
+    );
+
+    private static boolean isDeferrableFurnishing(String itemId) {
+        if (itemId == null || itemId.isEmpty()) {
+            return false;
+        }
+        int colon = itemId.indexOf(':');
+        String path = (colon >= 0 ? itemId.substring(colon + 1) : itemId).toLowerCase(java.util.Locale.ROOT);
+        if (path.endsWith("_door") || path.endsWith("_trapdoor") || path.endsWith("_fence")
+                || path.endsWith("_wall") || path.endsWith("_gate")) {
+            return false;
+        }
+        for (String hint : FURNISHING_HINTS) {
+            if (path.contains(hint)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private WorldDigest currentWorldDigest(ServerPlayer player, Session session) {
-        return null;
+        try {
+            WorldDigest.ElevationDigest elevation = buildElevationDigest(player);
+            WorldDigest.CursorProgress progress = buildCursorProgress(session);
+            WorldDigest.InventoryDigest inventory = buildInventoryDigest(player, session);
+            return new WorldDigest(elevation, progress, inventory);
+        } catch (RuntimeException ex) {
+            ForgeBridge.LOGGER.warn("Could not assemble WorldDigest: {}", ex.getMessage());
+            return null;
+        }
+    }
+
+    private WorldDigest.ElevationDigest buildElevationDigest(ServerPlayer player) {
+        if (site.worldCopy()) {
+            JsonObject field = TerrainDesign.survey(level, site);
+            BlockPos min = Wire.position(field.get("min"), "terrain.min");
+            BlockPos max = Wire.position(field.get("max"), "terrain.max");
+            int sx = Math.max(1, max.getX() - min.getX() + 1);
+            int sy = Math.max(1, max.getY() - min.getY() + 1);
+            int sz = Math.max(1, max.getZ() - min.getZ() + 1);
+            int unknown = field.has("unknown_columns") ? Math.max(0, field.get("unknown_columns").getAsInt()) : 0;
+            int minY = field.has("min_surface_y") ? field.get("min_surface_y").getAsInt() : 0;
+            int maxY = field.has("max_surface_y") ? field.get("max_surface_y").getAsInt() : minY;
+            int relief = Math.max(0, maxY - minY);
+            int standableCount = 0;
+            if (field.has("standable") && field.get("standable").isJsonArray()) {
+                for (JsonElement rowEl : field.getAsJsonArray("standable")) {
+                    String row = rowEl.getAsString();
+                    for (int i = 0; i < row.length(); i++) {
+                        if (row.charAt(i) == '+') {
+                            standableCount++;
+                        }
+                    }
+                }
+            }
+            double ratio = Math.min(1.0, Math.max(0.0, (double) standableCount / Math.max(1, sx * sz)));
+            Map<String, Integer> features = new TreeMap<>();
+            if (field.has("feature_counts") && field.get("feature_counts").isJsonObject()) {
+                for (var entry : field.getAsJsonObject("feature_counts").entrySet()) {
+                    if (ContractWire.SAFE_TOKEN.matcher(entry.getKey()).matches()) {
+                        int count = entry.getValue().getAsInt();
+                        if (count >= 0) {
+                            features.put(entry.getKey(), count);
+                        }
+                    }
+                }
+            }
+            return new WorldDigest.ElevationDigest(List.of(sx, sy, sz), minY, maxY, relief, ratio, unknown, features);
+        }
+        BlockPos anchor = player.blockPosition();
+        BuildSite.Box area = site.area();
+        int minX = Math.max(area.min().getX(), anchor.getX() - 16);
+        int maxX = Math.min(area.max().getX(), anchor.getX() + 16);
+        int minZ = Math.max(area.min().getZ(), anchor.getZ() - 16);
+        int maxZ = Math.min(area.max().getZ(), anchor.getZ() + 16);
+        int sx = Math.max(1, maxX - minX + 1);
+        int sy = Math.max(1, area.max().getY() - area.min().getY() + 1);
+        int sz = Math.max(1, maxZ - minZ + 1);
+        int lowY = Integer.MAX_VALUE;
+        int highY = Integer.MIN_VALUE;
+        int unknown = 0;
+        int standable = 0;
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                BlockPos probe = new BlockPos(x, area.min().getY(), z);
+                if (!level.hasChunkAt(probe)) {
+                    unknown++;
+                    continue;
+                }
+                Integer surfaceY = null;
+                for (int y = area.max().getY(); y >= area.min().getY(); y--) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    var state = level.getBlockState(pos);
+                    if (state.getFluidState().isEmpty() && state.isFaceSturdy(level, pos, Direction.UP)) {
+                        surfaceY = y;
+                        if (BuildTerrain.canStand(level, pos.above())) {
+                            standable++;
+                        }
+                        break;
+                    }
+                }
+                if (surfaceY == null) {
+                    unknown++;
+                } else {
+                    lowY = Math.min(lowY, surfaceY - anchor.getY());
+                    highY = Math.max(highY, surfaceY - anchor.getY());
+                }
+            }
+        }
+        int minSurf = highY >= lowY ? lowY : 0;
+        int maxSurf = highY >= lowY ? highY : 0;
+        double ratio = Math.min(1.0, Math.max(0.0, (double) standable / Math.max(1, sx * sz)));
+        return new WorldDigest.ElevationDigest(List.of(sx, sy, sz), minSurf, maxSurf, maxSurf - minSurf, ratio, unknown, Map.of());
+    }
+
+    private WorldDigest.CursorProgress buildCursorProgress(Session session) {
+        JsonObject job = ownedJob(session);
+        if (job == null) {
+            return null;
+        }
+        String jobId = job.has("job_id") ? job.get("job_id").getAsString() : null;
+        String state = job.get("state").getAsString();
+        int total = Math.max(0, job.get("total").getAsInt());
+        int processed = Math.max(0, Math.min(total, job.get("processed").getAsInt()));
+        int placed = job.has("placed") ? Math.max(0, job.get("placed").getAsInt()) : 0;
+        int removed = job.has("removed") ? Math.max(0, job.get("removed").getAsInt()) : 0;
+        int deferred = job.has("deferred_shortage_count") ? Math.max(0, job.get("deferred_shortage_count").getAsInt()) : 0;
+        BuildPhase currentPhase = job.has("current_phase") && !job.get("current_phase").isJsonNull()
+                ? BuildPhase.parse(job.get("current_phase").getAsString()) : null;
+        String clusterId = job.has("current_cluster_id") && !job.get("current_cluster_id").isJsonNull()
+                ? job.get("current_cluster_id").getAsString() : null;
+        return new WorldDigest.CursorProgress(jobId, state, processed, total, placed, removed, deferred, currentPhase, clusterId);
+    }
+
+    private WorldDigest.InventoryDigest buildInventoryDigest(ServerPlayer player, Session session) {
+        if (!site.survival()) {
+            return new WorldDigest.InventoryDigest(16, 0, true, Map.of(), Map.of(), List.of());
+        }
+        JsonObject supply = supplyContext(session, player.getUUID());
+        boolean approved = supply.has("warehouse_approved") && supply.get("warehouse_approved").getAsBoolean();
+        int containers = supply.has("containers") ? Math.max(0, supply.get("containers").getAsInt()) : 0;
+        Map<String, Integer> stocked = new TreeMap<>();
+        if (approved && supply.has("warehouse_items") && supply.get("warehouse_items").isJsonObject()) {
+            copySafeIntMap(supply.getAsJsonObject("warehouse_items"), stocked);
+        } else if (!approved) {
+            var previewStocks = Warehouse.scan(level, site, new Warehouse.Source(player.getUUID(), player.blockPosition()));
+            containers = previewStocks.size();
+            copySafeIntMap(Warehouse.jsonTotals(Warehouse.stocked(previewStocks)), stocked);
+        }
+        Map<String, Integer> missing = new TreeMap<>();
+        List<String> deferrable = new ArrayList<>();
+        if (supply.has("requirements") && supply.get("requirements").isJsonObject()) {
+            for (var entry : supply.getAsJsonObject("requirements").entrySet()) {
+                String itemId = entry.getKey();
+                if (!ContractWire.SAFE_TOKEN.matcher(itemId).matches() || !entry.getValue().isJsonObject()) {
+                    continue;
+                }
+                JsonObject row = entry.getValue().getAsJsonObject();
+                int miss = row.has("missing") ? row.get("missing").getAsInt() : 0;
+                if (miss > 0) {
+                    missing.put(itemId, miss);
+                    if (isDeferrableFurnishing(itemId)) {
+                        deferrable.add(itemId);
+                    }
+                }
+            }
+        }
+        return new WorldDigest.InventoryDigest(16, containers, approved, stocked, missing, deferrable);
+    }
+
+    private static void copySafeIntMap(JsonObject source, Map<String, Integer> target) {
+        for (var entry : source.entrySet()) {
+            if (ContractWire.SAFE_TOKEN.matcher(entry.getKey()).matches() && entry.getValue().isJsonPrimitive()) {
+                int count = entry.getValue().getAsInt();
+                if (count >= 0) {
+                    target.put(entry.getKey(), count);
+                }
+            }
+        }
     }
 
     private void handleContractSubcommand(ServerPlayer player, Session session, String verb, String args) {
+        String trimmed = args == null ? "" : args.strip();
         ForgeBridge.LOGGER.info("architect_contract_subcommand player={} verb={} args={}",
-                player.getUUID(), verb, args);
-        tell(player, "已收到操作指令（" + verb + "），待对应施工模块处理。");
+                player.getUUID(), verb, trimmed);
+        if (verb.equals("skip_shortage")) {
+            UUID target = trimmed.isEmpty()
+                    ? (session.draft != null ? session.draft.id() : session.active)
+                    : parseUuid(trimmed);
+            if (session.draft != null && session.reviewing && session.draft.id().equals(target)) {
+                decide(player, session, target, true, false);
+                return;
+            }
+            JsonObject job = ownedJob(session);
+            if (job != null && session.active != null && session.active.equals(target)) {
+                construction.skipShortageFurnishings(player.getUUID());
+                if (construction.offerPlanning(session.active)) {
+                    construction.planningHint("后置紧缺软装，优先完成已备齐的主体与封顶结构", taskBrain && runtimeOnline());
+                }
+                JsonObject refreshed = ownedJob(session);
+                if (refreshed != null && refreshed.get("state").getAsString().equals("paused")) {
+                    construction.control("resume", session.active, player.getUUID());
+                }
+                tell(player, "已将紧缺软装设为后置，先推进主体与封顶施工；补齐材料后再补装。");
+                return;
+            }
+            tell(player, "已记录跳过紧缺软装偏好。");
+            return;
+        }
+        if (verb.equals("swap_material")) {
+            String[] tokens = trimmed.isEmpty() ? new String[0] : trimmed.split("\\s+");
+            if (tokens.length < 1) {
+                throw Wire.invalid("需要指定目标方案编号。");
+            }
+            parseUuid(tokens[0]);
+            String swapPrompt;
+            if (tokens.length >= 3) {
+                String fromItem = ContractWire.requireSafeToken(tokens[1], "from");
+                String toItem = ContractWire.requireSafeToken(tokens[2], "to");
+                swapPrompt = "请将方案中的 " + fromItem + " 局部替换为 " + toItem;
+            } else {
+                swapPrompt = "请将方案中的紧缺材料替换为附近箱子已备齐的同类材料";
+            }
+            boolean terrainTarget = (session.draft != null && session.draft.terrain())
+                    || (session.active != null && session.active.equals(currentJob()) && construction.terrainJob());
+            if (terrainTarget) {
+                requestTerrain(player, session, swapPrompt, true);
+            } else {
+                request(player, swapPrompt);
+            }
+        }
     }
 
     private JsonObject supplyContext(Session session, UUID owner) {
@@ -571,7 +801,9 @@ final class ArchitectService {
             if (pending.session.reviewing && !Set.of("inspect", "finish").contains(operation)) {
                 throw Wire.conflict("change_pending", "请先处理待审阅方案。");
             }
-            return construction.planning(operation, pending.player, body, observations);
+            JsonObject result = construction.planning(operation, pending.player, body, observations);
+            maybeRenderPlanningButtons(pending.player, operation, body);
+            return result;
         }
         if (writable && runtimeOnline() && job != null) {
             if (operation.equals("claim") && body.has("brain") && !taskBrain) {
@@ -584,7 +816,9 @@ final class ArchitectService {
                 }
                 ServerPlayer player = level.getServer().getPlayerList().getPlayer(entry.getKey());
                 if (permitted(player)) {
-                    return construction.planning(operation, player, body, observations);
+                    JsonObject result = construction.planning(operation, player, body, observations);
+                    maybeRenderPlanningButtons(player, operation, body);
+                    return result;
                 }
             }
         }
@@ -594,14 +828,48 @@ final class ArchitectService {
         throw Wire.conflict("stale_planning", "施工、玩家授权或连接状态已改变。");
     }
 
+    private static void maybeRenderPlanningButtons(ServerPlayer player, String operation, JsonObject body) {
+        if (!operation.equals("finish") || !body.has("notify") || !body.get("notify").getAsBoolean()
+                || !body.has("chat_actions") || !body.get("chat_actions").isJsonArray()) {
+            return;
+        }
+        var rows = body.getAsJsonArray("chat_actions");
+        if (rows.isEmpty() || rows.size() > 8) {
+            return;
+        }
+        List<ChatActionButton> buttons = new ArrayList<>();
+        for (var row : rows) {
+            try {
+                buttons.add(ChatActionButton.fromJson(Wire.object(row, "chat_action")));
+            } catch (RuntimeException ignored) {
+                return;
+            }
+        }
+        if (!buttons.isEmpty()) {
+            renderActionButtons(player, buttons);
+        }
+    }
+
     JsonObject survey(JsonObject body, NpcObservations observations) {
         Pending pending = requireRequest(body);
         Request request = pending.session.request;
-        boolean terrain = request.input.has("terrain_design");
-        if (terrain && "terrain_map".equals(body.has("action") ? body.get("action").getAsString() : null)
-                && request.stagedReport == null) {
+        String action = body.has("action") ? body.get("action").getAsString() : null;
+        if ("terrain_map".equals(action) && site.worldCopy() && request.stagedReport == null) {
+            if (!request.input.has("terrain_design")) {
+                boolean revise = (pending.session.draft != null && pending.session.draft.terrain())
+                        || (pending.session.active != null && pending.session.active.equals(currentJob()) && construction.terrainJob());
+                if (revise && pending.session.draft == null) {
+                    JsonObject runningJob = ownedJob(pending.session);
+                    if (runningJob != null && "running".equals(runningJob.get("state").getAsString())) {
+                        construction.control("pause", pending.session.active, pending.player.getUUID());
+                    }
+                }
+                request.input.addProperty("terrain_design", revise ? "revise" : "new");
+                request.expires = Long.MAX_VALUE;
+            }
             return construction.surveyTerrain();
         }
+        boolean terrain = request.input.has("terrain_design");
         boolean passive = request.input.has("feedback");
         if (observations == null || !(request.input.has("survey") || passive || terrain) || request.stagedReport != null
                 || passive && !construction.observationCheckpoint(request.siteJob)) {
@@ -665,7 +933,8 @@ final class ArchitectService {
             return;
         }
         String reason = job.get("reason").getAsString();
-        String notice = session.active + "/" + reason;
+        int cursor = job.has("processed") ? job.get("processed").getAsInt() : 0;
+        String notice = session.active + "/" + cursor + "/" + blockerCategory(reason);
         if (notice.equals(session.notifiedProblem)
                 || Set.of("paused_by_request", "visual_checkpoint", "change_pending", "change_rejected",
                         "restart_verification", "server_stopping").contains(reason)) {
@@ -687,6 +956,27 @@ final class ArchitectService {
             });
         }
         session.notifiedProblem = notice;
+    }
+
+    private static String blockerCategory(String reason) {
+        if (reason == null) {
+            return "unknown";
+        }
+        if (reason.startsWith("scaffold_")) {
+            return "scaffold_blocker";
+        }
+        if (Set.of("awaiting_materials", "warehouse_unreachable", "out_of_material", "out_of_tool",
+                "workstation_unreachable", "workshop_inventory").contains(reason)) {
+            return "supply_shortage";
+        }
+        if (Set.of("protected_facility", "protected_area", "outside_effect", "outside_worksite", "hazardous_terrain").contains(reason)) {
+            return "site_protection";
+        }
+        if (Set.of("no_reachable_placement_stance", "no_reachable_break_stance", "placement_stalled",
+                "navigation_timeout", "planning_blocked", "waiting_for_space").contains(reason)) {
+            return "reach_or_stance";
+        }
+        return reason;
     }
 
     private void tickSurvey(NpcObservations observations) {
@@ -728,7 +1018,25 @@ final class ArchitectService {
         Session session = pending.session;
         Request request = session.request;
         String mode = Wire.string(body.get("mode"), "mode");
-        if (request.input.has("terrain_design")) {
+        boolean terrainPayload = request.input.has("terrain_design")
+                || mode.equals("check")
+                || body.has("design_review")
+                || (body.has("plan") && body.get("plan").isJsonObject() && body.getAsJsonObject("plan").has("terrain"));
+        if (terrainPayload && site.worldCopy()) {
+            if (!request.input.has("terrain_design")) {
+                String inferred = mode.equals("revise")
+                        || (session.draft != null && session.draft.terrain())
+                        || (session.active != null && session.active.equals(currentJob()) && construction.terrainJob())
+                        ? "revise" : "new";
+                if (inferred.equals("revise") && session.draft == null) {
+                    JsonObject runningJob = ownedJob(session);
+                    if (runningJob != null && "running".equals(runningJob.get("state").getAsString())) {
+                        construction.control("pause", session.active, pending.player.getUUID());
+                    }
+                }
+                request.input.addProperty("terrain_design", inferred);
+                request.expires = Long.MAX_VALUE;
+            }
             return stageTerrain(body, pending, mode);
         }
         if (request.input.has("feedback") && (!mode.equals("revise")
@@ -1048,14 +1356,19 @@ final class ArchitectService {
                 }
             } else if (session.draft != null && session.draft.terrain() && id.equals(session.draft.id())) {
                 Path folder = previewFolder(id);
-                var links = Component.literal("Blender 最终预览  ").append(fileLink(folder.resolve("proposed.png"), "正面"))
-                        .append("  ").append(fileLink(folder.resolve("proposed-rear.png"), "背面"));
-                if (Files.isRegularFile(folder.resolve("proposed-interior.png"))) {
-                    links.append("  ").append(fileLink(folder.resolve("proposed-interior.png"), "剖面"));
+                if (Files.isRegularFile(folder.resolve("proposed.png"))) {
+                    var links = Component.literal("Blender 最终预览  ").append(fileLink(folder.resolve("proposed.png"), "正面"))
+                            .append("  ").append(fileLink(folder.resolve("proposed-rear.png"), "背面"));
+                    if (Files.isRegularFile(folder.resolve("proposed-interior.png"))) {
+                        links.append("  ").append(fileLink(folder.resolve("proposed-interior.png"), "剖面"));
+                    }
+                    tell(player, links.append("  ").append(fileLink(folder.resolve("revision-review.blend"), "Blender 工程")));
                 }
-                tell(player, links.append("  ").append(fileLink(folder.resolve("revision-review.blend"), "Blender 工程")));
             } else {
-                tell(player, Component.literal("预览图已生成 ").append(fileLink(previewFolder(id).resolve("proposed.png"), "打开图片")));
+                Path proposed = previewFolder(id).resolve("proposed.png");
+                if (Files.isRegularFile(proposed)) {
+                    tell(player, Component.literal("预览图已生成 ").append(fileLink(proposed, "打开图片")));
+                }
             }
         }
         return ok();
@@ -1078,10 +1391,18 @@ final class ArchitectService {
             byte[] bytes = Files.readAllBytes(manifest);
             JsonObject proof = Wire.object(JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)), "preview manifest");
             JsonObject checksums = Wire.object(proof.get("files"), "preview manifest files");
-            var names = new ArrayList<>(List.of("proposed.png", "proposed-rear.png", "revision-review.blend",
-                    "materials.json", "reflection.json"));
-            if (checksums.has("proposed-interior.png")) names.add("proposed-interior.png");
+            boolean renderSkipped = "skip".equalsIgnoreCase(System.getenv("MC_AI_BUILDER_RENDER_MODE"));
+            var names = new ArrayList<>(List.of("materials.json", "reflection.json"));
+            if (!renderSkipped) {
+                names.addAll(List.of("proposed.png", "proposed-rear.png", "revision-review.blend"));
+            }
+            for (String existingKey : checksums.keySet()) {
+                if (!names.contains(existingKey)) {
+                    names.add(existingKey);
+                }
+            }
             for (String name : names) {
+                if (name.contains("/") || name.contains("\\") || name.contains("..")) return "";
                 String expected = Wire.string(checksums.get(name), "preview checksum");
                 if (!expected.equals(previewDigest(folder.resolve(name)))) return "";
             }
@@ -1266,6 +1587,7 @@ final class ArchitectService {
         if (site.worldCopy()) {
             out.addProperty("site_authorization", site.scope().toString());
             out.addProperty("site_rotation", site.rotation().ordinal() * 90);
+            out.add("site_origin", Wire.position(site.origin()));
         }
         out.add("position", Wire.position(position));
         if (hit.getType() == HitResult.Type.BLOCK && site.area().contains(hit.getBlockPos())) {

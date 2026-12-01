@@ -5,6 +5,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import dev.mcaibuilder.bridge.contracts.PlanContract;
 import dev.mcaibuilder.bridge.contracts.StepContract;
+import dev.mcaibuilder.bridge.sim.PhaseClusterScheduler;
+import dev.mcaibuilder.bridge.sim.SimBlockState;
+import dev.mcaibuilder.bridge.sim.SimPos;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
@@ -84,7 +87,9 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
         }
 
         boolean matches(BlockState actual) {
-            return replica ? ProjectBlocks.alignJoins(actual, state) == state : ConstructionService.matches(actual, state);
+            return replica
+                    ? ProjectBlocks.alignJoins(actual, state) == state || ConstructionService.matches(actual, state)
+                    : ConstructionService.matches(actual, state);
         }
 
         boolean light() {
@@ -190,7 +195,7 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
     }
 
     Comparator<WorkStep> revisionPlacementOrder() {
-        if (sourceProject == null && !buildingId.startsWith("cottage_") && !voxel() && !lighting) {
+        if (LEGACY_EXECUTION && sourceProject == null && !buildingId.startsWith("cottage_") && !voxel() && !lighting) {
             return Comparator.comparing(WorkStep::target, PLACEMENT_ORDER);
         }
         var order = new HashMap<BlockPos, Integer>();
@@ -293,6 +298,7 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
         }
 
         List<Target> targets = new ArrayList<>(actions.size());
+        List<Boolean> explicitContracts = new ArrayList<>(actions.size());
         Map<BlockPos, JsonObject> model = new TreeMap<>(BUILD_ORDER);
         Map<BlockPos, Target> byPosition = new LinkedHashMap<>();
         for (JsonElement element : actions) {
@@ -332,8 +338,11 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
             } catch (IllegalArgumentException badStep) {
                 throw Wire.invalid(badStep.getMessage());
             }
+            boolean hasExplicit = schema >= PlanContract.SCHEMA_V2
+                    && (action.has("phase") || action.has("cluster_id") || action.has("defer_on_shortage"));
             Target target = new Target(local, world, state, item, replica, stepContract);
             targets.add(target);
+            explicitContracts.add(hasExplicit);
             byPosition.put(world, target);
             JsonObject block = new JsonObject();
             block.add("local", Wire.position(local));
@@ -354,20 +363,58 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
         if (!declared.equals(bounds(model.keySet()))) {
             throw Wire.invalid("Declared bounds differ from the target coordinates");
         }
-        Comparator<Target> order = project != null || buildingId.startsWith("cottage_") || buildingId.startsWith("voxel_")
-                ? supportedLayers(targets, byPosition) : PLACEMENT_ORDER;
-        targets.sort(Comparator.comparing(Target::light).thenComparing(order));
         JsonArray blocks = new JsonArray();
         model.values().forEach(blocks::add);
         String modelHash = Wire.sha256(blocks);
         if (data.has("model_sha256") && !modelHash.equals(Wire.string(data.get("model_sha256"), "model_sha256"))) {
             throw Wire.invalid("Model content hash does not match the supplied blocks");
         }
+        TerrainDesign parsedTerrain = terrainDesign
+                ? TerrainDesign.read(Wire.object(data.get("terrain"), "terrain"), site, origin, rotation, byPosition)
+                : null;
+        if (LEGACY_EXECUTION) {
+            Comparator<Target> order = project != null || buildingId.startsWith("cottage_") || buildingId.startsWith("voxel_")
+                    ? supportedLayers(targets, byPosition) : PLACEMENT_ORDER;
+            targets.sort(Comparator.comparing(Target::light).thenComparing(order));
+        } else {
+            List<PhaseClusterScheduler.SimTarget> simInputs = new ArrayList<>(targets.size());
+            for (int i = 0; i < targets.size(); i++) {
+                Target t = targets.get(i);
+                SimBlockState simState = SimBlockState.fromJson(Wire.state(t.state()));
+                simInputs.add(new PhaseClusterScheduler.SimTarget(
+                        i,
+                        new SimPos(t.local().getX(), t.local().getY(), t.local().getZ()),
+                        new SimPos(t.world().getX(), t.world().getY(), t.world().getZ()),
+                        simState,
+                        t.stepContract(),
+                        explicitContracts.get(i)
+                ));
+            }
+            Set<SimPos> fndSet = new HashSet<>();
+            List<SimPos> landList = new ArrayList<>();
+            if (parsedTerrain != null) {
+                parsedTerrain.foundation().forEach(p -> fndSet.add(new SimPos(p.getX(), p.getY(), p.getZ())));
+                parsedTerrain.landings().forEach(p -> landList.add(new SimPos(p.getX(), p.getY(), p.getZ())));
+            }
+            List<PhaseClusterScheduler.ScheduledTarget> scheduled = PhaseClusterScheduler.schedule(
+                    simInputs, fndSet, landList
+            );
+            List<Target> reordered = new ArrayList<>(scheduled.size());
+            Map<BlockPos, Target> updatedByPos = new LinkedHashMap<>(scheduled.size() * 2);
+            for (PhaseClusterScheduler.ScheduledTarget st : scheduled) {
+                Target orig = targets.get(st.originalIndex());
+                Target updated = new Target(orig.local(), orig.world(), orig.state(), orig.item(), orig.replica(), st.contract());
+                reordered.add(updated);
+                updatedByPos.put(updated.world(), updated);
+            }
+            targets = reordered;
+            byPosition = updatedByPos;
+        }
         return new BuildPlan(id, buildingId, version, origin, rotation, modelHash, List.copyOf(targets),
                 Map.copyOf(byPosition), bounds(byPosition.keySet()),
                 data.has("lighting") && data.get("lighting").getAsBoolean(),
                 data.has("localized") && data.get("localized").getAsBoolean(), project,
-                terrainDesign ? TerrainDesign.read(Wire.object(data.get("terrain"), "terrain"), site, origin, rotation, byPosition) : null,
+                parsedTerrain,
                 schema);
     }
 

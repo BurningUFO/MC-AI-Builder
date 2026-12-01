@@ -195,8 +195,14 @@ def decide(runtime, context, *, request=None, offer=None):
         raise
     finally:
         if offer and not (offer.get("brain") and applied):
+            should_notify = request is None
+            finish_kwargs = {}
+            if should_notify and not applied and hasattr(runtime, "coalesce_blocker_alert"):
+                should_notify, ending, finish_kwargs = runtime.coalesce_blocker_alert(
+                    offer, context.get("task"), ending
+                )
             with suppress(BridgeError, OSError):
-                send("finish", reason=ending, notify=request is None)
+                send("finish", reason=ending, notify=should_notify, **finish_kwargs)
 
 
 def run_once(runtime):

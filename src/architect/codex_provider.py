@@ -5,6 +5,7 @@ from base64 import b64encode
 from contextlib import aclosing
 from contextlib import contextmanager
 from contextvars import ContextVar
+from collections import Counter
 from hashlib import sha256
 from importlib.util import find_spec
 import json
@@ -29,16 +30,21 @@ from src.architect.providers import _bad_constant, _unique_pairs
 from src.architect.grammar import LIGHTING, ROOF_STYLES
 from src.architect.scene import SCENE_SCHEMA, VISION_PROMPT, decode_scene, scene_context_message
 from src.architect import feedback, survey, terrain_design
+from src.renderers.revision_preview import resolve_render_mode
 
 DEFAULT_MODEL = "gpt-6.2-sol"
 DEFAULT_EFFORT = "medium"
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 MAX_CONTEXT_BYTES = 20000
 MAX_RESPONSE_BYTES = 32768
+SLIDING_WINDOW_RECENT = 4
+MAX_RECENT_MESSAGE_CHARS = 600
+MAX_RECENT_REPLY_CHARS = 180
 CONTEXT_KEYS = (
     "message", "dimension", "position", "facing", "suggested_origin", "approved_area",
     "ground_near_anchor", "fixed_site", "construction", "design", "supply", "available_mod_blocks",
     "phase", "event", "sites", "gaze", "workspace_projects", "task", "work", "tool_results",
+    "world_digest", "inventory_guidance", "history_summary",
 )
 NON_TOOL_ITEMS = {"userMessage", "agentMessage", "reasoning", "functionCallOutput", "contextCompaction"}
 
@@ -120,21 +126,134 @@ INTENT_SCHEMA = {
 }
 
 
+def _clean_recent_row(row: dict, *, include_reply: bool = True) -> dict:
+    cleaned = {"message": str(row["message"])[:MAX_RECENT_MESSAGE_CHARS]}
+    if "action" in row:
+        cleaned["action"] = str(row["action"])[:48]
+    if include_reply and row.get("reply"):
+        cleaned["reply"] = str(row["reply"])[:MAX_RECENT_REPLY_CHARS]
+    return cleaned
+
+
+def compress_dialog_history(older_turns: list[dict], *, max_decisions: int = 6) -> dict:
+    """Summarize older multi-turn history outside the live sliding window into a bounded digest."""
+    counts = Counter(str(turn.get("action", "chat"))[:32] for turn in older_turns)
+    significant_actions = {
+        "create_design", "revise_design", "surgical_edit", "load_project",
+        "terrain_design", "terrain_edit", "get_material_status", "pause_construction",
+    }
+    milestones: list[str] = []
+    seen_snippets: set[str] = set()
+    for idx, turn in enumerate(older_turns, 1):
+        act = str(turn.get("action", "chat"))
+        msg = str(turn.get("message", "")).strip()
+        snippet = msg[:56] + ("…" if len(msg) > 56 else "")
+        if act in significant_actions or idx == 1 or idx == len(older_turns):
+            entry = f"#{idx}[{act}] {snippet}"
+            if snippet not in seen_snippets:
+                seen_snippets.add(snippet)
+                milestones.append(entry)
+    if len(milestones) > max_decisions:
+        milestones = [milestones[0], *milestones[-(max_decisions - 1):]]
+    first_msg = str(older_turns[0].get("message", "")).strip()
+    return {
+        "compressed_turns": len(older_turns),
+        "initial_goal": first_msg[:100] + ("…" if len(first_msg) > 100 else ""),
+        "key_decisions": milestones,
+        "action_counts": dict(sorted(counts.items())),
+    }
+
+
+def compact_terrain_payload(payload: dict, *, max_bytes: int = 120_000) -> str:
+    """Bound multi-turn terrain design payloads so prompts never bloat toward 230s timeouts."""
+    working = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    while True:
+        encoded = json.dumps(working, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) <= max_bytes:
+            return encoded
+        terrain = working.get("terrain")
+        if isinstance(terrain, dict) and len(terrain.get("low_plants", ())) > 32:
+            terrain["low_plants"] = terrain["low_plants"][:max(32, len(terrain["low_plants"]) // 2)]
+        elif isinstance(terrain, dict) and len(terrain.get("features", ())) > 64:
+            terrain["features"] = terrain["features"][:max(64, len(terrain["features"]) // 2)]
+        elif len(working.get("material_palette", ())) > 96:
+            working["material_palette"] = working["material_palette"][:max(96, len(working["material_palette"]) // 2)]
+        elif isinstance(working.get("inventory_guidance"), dict) and "stocked_highlights" in working["inventory_guidance"]:
+            items = list(working["inventory_guidance"]["stocked_highlights"].items())
+            if len(items) > 6:
+                working["inventory_guidance"]["stocked_highlights"] = dict(items[:6])
+            else:
+                working.pop("inventory_digest", None)
+                break
+        elif "inventory_digest" in working:
+            working.pop("inventory_digest", None)
+        else:
+            return encoded
+
+
 def context_message(context: dict) -> str:
-    payload = {key: context[key] for key in CONTEXT_KEYS if key in context}
-    recent = context.get("recent", [])[-4:]
-    payload["recent"] = [{key: row[key] for key in ("message", "action", "reply") if key in row}
-                         for row in recent if len(row.get("message", "")) <= 240]
+    payload = {
+        key: json.loads(json.dumps(context[key], ensure_ascii=False, allow_nan=False))
+        for key in CONTEXT_KEYS
+        if key in context
+    }
+    raw_recent = [
+        row for row in context.get("recent", [])
+        if isinstance(row, dict) and 0 < len(str(row.get("message", ""))) <= MAX_RECENT_MESSAGE_CHARS
+    ]
+    if len(raw_recent) > SLIDING_WINDOW_RECENT:
+        older = raw_recent[:-SLIDING_WINDOW_RECENT]
+        window = raw_recent[-SLIDING_WINDOW_RECENT:]
+        if "history_summary" not in payload:
+            payload["history_summary"] = compress_dialog_history(older)
+        payload["recent"] = [_clean_recent_row(row) for row in window]
+    else:
+        payload["recent"] = [_clean_recent_row(row) for row in raw_recent]
+
+    stripped_replies = False
     while True:
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) <= MAX_CONTEXT_BYTES:
             return encoded
-        if payload["recent"]:
+        if not stripped_replies and any("reply" in row for row in payload.get("recent", ())):
+            payload["recent"] = [_clean_recent_row(row, include_reply=False) for row in payload["recent"]]
+            stripped_replies = True
+        elif isinstance(payload.get("history_summary"), dict) and len(payload["history_summary"].get("key_decisions", ())) > 2:
+            payload["history_summary"]["key_decisions"] = payload["history_summary"]["key_decisions"][-2:]
+        elif len(payload.get("recent", ())) > 1:
             payload["recent"].pop(0)
         elif payload.get("workspace_projects"):
-            payload["workspace_projects"] = payload["workspace_projects"][:-1]
+            step = max(1, len(payload["workspace_projects"]) // 3)
+            payload["workspace_projects"] = payload["workspace_projects"][:-step]
         elif len(payload.get("tool_results", ())) > 1:
             payload["tool_results"] = payload["tool_results"][1:]
+        elif len(payload.get("available_mod_blocks", ())) > 24:
+            half = max(24, len(payload["available_mod_blocks"]) // 2)
+            payload["available_mod_blocks"] = payload["available_mod_blocks"][:half]
+        elif (isinstance(payload.get("world_digest"), dict)
+              and isinstance(payload["world_digest"].get("inventory_digest"), dict)
+              and len(payload["world_digest"]["inventory_digest"].get("stocked_totals", {})) > 8):
+            stocked = payload["world_digest"]["inventory_digest"]["stocked_totals"]
+            top = dict(sorted(stocked.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+            payload["world_digest"]["inventory_digest"]["stocked_totals"] = top
+        elif isinstance(payload.get("task"), dict) and len(payload["task"].get("memory", ())) > 2:
+            payload["task"]["memory"] = payload["task"]["memory"][-2:]
+        elif (isinstance(payload.get("design"), dict)
+              and isinstance(payload["design"].get("parameters"), dict)
+              and isinstance(payload["design"]["parameters"].get("modules"), list)
+              and len(payload["design"]["parameters"]["modules"]) > 12):
+            mods = payload["design"]["parameters"]["modules"]
+            payload["design"]["parameters"] = {
+                **{k: v for k, v in payload["design"]["parameters"].items() if k != "modules"},
+                "module_count": len(mods),
+                "modules_sample": mods[:12],
+            }
+        elif payload.get("recent"):
+            payload["recent"].pop(0)
+        elif "history_summary" in payload:
+            payload.pop("history_summary", None)
+        elif "inventory_guidance" in payload:
+            payload.pop("inventory_guidance", None)
         else:
             raise ModelError("Codex Architect context exceeds the input limit")
 
@@ -239,19 +358,22 @@ class CodexProvider:
     def terrain_with_metrics(self, purpose, payload, *, observation=None, previews=()):
         from openai_codex import ExternalMessage
 
-        message = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        message = compact_terrain_payload(payload)
         if len(message.encode("utf-8")) > 140_000:
             raise InvalidOutput("Terrain design context exceeds its input limit")
         metrics = {"requested_model": self.model, "requested_effort": self.effort, "status": "reserved",
                    "context_bytes": len(message.encode("utf-8")), "context_sha256": sha256(message.encode()).hexdigest()}
         images = []
-        if purpose == "reflect" or (purpose == "design" and previews):
+        skip_render = purpose == "reflect" and not previews and resolve_render_mode() == "skip"
+        if (purpose == "reflect" and not skip_render) or (purpose == "design" and previews):
             if observation is not None or not 1 <= len(previews) <= 3 or (purpose == "reflect" and len(previews) < 2):
                 raise ValueError("A Blender review needs authorized candidate images.")
             for name, image in previews:
                 png, width, height = rgb_png(image, max_bytes=2_000_000, max_width=1024, max_height=768)
                 images.append((name, png, width, height))
             metrics["purpose"] = "blender_design_review" if purpose == "reflect" else "blender_design_preview"
+        elif skip_render:
+            metrics["purpose"] = "blender_design_review_skipped"
         elif purpose == "correct":
             if observation is not None or previews:
                 raise ValueError("Patch correction uses the original issue and its verification report.")

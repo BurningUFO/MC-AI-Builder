@@ -13,6 +13,13 @@
 
 细化有辨识度的局部时，先看主体、托件、饰面的数量、厚度和接合位置。用 `materials --state` 核对 BMC4 实际模型，按需在 `design.py` 搭一个组合，用近景或剖面验证。创作可先试一个代表性构件，确认它在正常视距仍清楚再推广。复刻按原像素裁图，分别观察搭建阶段，证据不足时记录采用的状态及推断依据。
 
+## 游戏内统一 @Builder 流与纯 CPU 离线验证
+
+- 游戏内与在线编排统一以自然语言 `@Builder` 为主入口（`WorldDigest` 自动识别坡地高差并注入 16 格供料箱「看米下锅」清单，施工中途局部改图自动路由至 `terrain_design` / `replace_blocks` 选择器热替换并继承已放置方块），不再强依赖手工拼接 `/architect design` 或 `/architect survey`（旧子命令仅作兼容保留）。
+- 在线生成与改图先经毫秒级 `SpatialLinter`（`src/architect/spatial_linter.py`）拦截阶梯踏步跳变、楼梯碰头、门洞受阻、孤立楼层、重力块悬空与超限悬挑，并以 Plan Contract v2（`FOUNDATION_STAIRS` → `STRUCTURE` → `ROOF` → `FURNISHING` + 软装缺料 `defer_on_shortage`）交付具身施工引擎。
+- 无 GPU / 不启动 Minecraft / 不调外部 API 的纯 CPU 离线回归统一使用：
+  `$env:MC_AI_BUILDER_RENDER_MODE = 'skip'`，依次运行 `.\tools\m1.ps1 Build -Offline`、`.\tools\m1.ps1 Test` 与 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p "test_*.py"`。
+
 ## Workspace Hygiene Rules
 
 - 不在 `.cache/` 或 `mc-test/` 中新建 `.py`、`.ps1` 脚本。可复用的实测与排障脚本放 `tests/live/`，路径统一经 `tests/live/live_paths.py` 或 `tools/mc_paths.py` 从仓库根定位。

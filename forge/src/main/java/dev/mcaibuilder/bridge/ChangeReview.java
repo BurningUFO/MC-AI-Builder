@@ -21,6 +21,12 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
 
     static ChangeReview inspect(ServerLevel level, BuildSite site, BuildPlan old, BuildPlan next,
                                 SiteSnapshot snapshot, Consumer<WorkStep> checkSafety) {
+        return inspect(level, site, old, next, snapshot, Set.of(), checkSafety);
+    }
+
+    static ChangeReview inspect(ServerLevel level, BuildSite site, BuildPlan old, BuildPlan next,
+                                SiteSnapshot snapshot, Set<BlockPos> temporaryScaffolds,
+                                Consumer<WorkStep> checkSafety) {
         Set<BlockPos> positions = new TreeSet<>(BuildPlan.BUILD_ORDER);
         positions.addAll(old.byPosition().keySet());
         positions.addAll(next.byPosition().keySet());
@@ -33,11 +39,10 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
         List<WorkStep> placements = new ArrayList<>();
         for (BlockPos pos : positions) {
             BuildPlan.Target wanted = next.at(pos);
-            BlockState actual = level.getBlockState(pos);
+            BlockState actual = temporaryScaffolds.contains(pos) ? AIR : level.getBlockState(pos);
             BlockState desired = goal(wanted);
-            boolean unchanged = next.terrain() != null ? actual == desired
-                    : ConstructionService.matches(actual, desired)
-                      || next.localized() && ConstructionService.matches(goal(old.at(pos)), desired);
+            boolean unchanged = ConstructionService.matches(actual, desired)
+                    || (next.terrain() == null && next.localized() && ConstructionService.matches(goal(old.at(pos)), desired));
             if (wanted == null && !snapshot.owns(pos)) {
                 continue;
             }

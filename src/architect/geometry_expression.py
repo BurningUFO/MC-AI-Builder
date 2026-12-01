@@ -10,14 +10,14 @@ _COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
             ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
 
 
-def predicate(source):
-    """Return a predicate over integer x, y, z; reject calls, attributes and Python execution."""
+def _compile_ast(source):
     if not isinstance(source, str) or not 0 < len(source) <= 512:
         raise ValueError("几何表达式长度无效。")
     try:
         root = ast.parse(source, mode="eval")
     except (SyntaxError, ValueError, RecursionError):
         raise ValueError("几何表达式语法无效。") from None
+
     def check(node):
         if isinstance(node, ast.Expression):
             check(node.body)
@@ -70,6 +70,13 @@ def predicate(source):
             left = right
         return True
 
+    return root, calculate
+
+
+def predicate(source):
+    """Return a predicate over integer x, y, z; reject calls, attributes and Python execution."""
+    root, calculate = _compile_ast(source)
+
     def matches(point):
         try:
             return bool(calculate(root, dict(zip(("x", "y", "z"), point, strict=True))))
@@ -77,3 +84,19 @@ def predicate(source):
             raise ValueError("几何表达式不能除以零。") from None
 
     return matches
+
+
+def integer_expression(source):
+    """Return a safe integer evaluator over (x, y, z) for heightfields (e.g. roof_courses)."""
+    root, calculate = _compile_ast(source)
+
+    def evaluate(point):
+        try:
+            val = calculate(root, dict(zip(("x", "y", "z"), point, strict=True)))
+        except ZeroDivisionError:
+            raise ValueError("几何表达式不能除以零。") from None
+        if type(val) is not int:
+            raise ValueError("高度表达式必须返回整数半格高度。")
+        return val
+
+    return evaluate

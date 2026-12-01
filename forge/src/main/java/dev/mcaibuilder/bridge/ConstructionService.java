@@ -4,6 +4,11 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import dev.duzo.players.entities.FakePlayerEntity;
+import dev.mcaibuilder.bridge.sim.ConnectedStateMatcher;
+import dev.mcaibuilder.bridge.sim.SimBlockState;
+import dev.mcaibuilder.bridge.sim.SimFace;
+import dev.mcaibuilder.bridge.sim.SimPhysics;
+import dev.mcaibuilder.bridge.sim.SimPos;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
@@ -19,10 +24,12 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraftforge.registries.ForgeRegistries;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -272,15 +279,11 @@ final class ConstructionService {
             }
         }
         for (BuildPlan.Target target : plan.targets()) {
-            BlockPos pos = target.world();
-            if (!site.canWorkAt(level, pos)) {
-                obstacles.put(pos, "site_not_loaded");
-                continue;
-            }
-            BlockState state = level.getBlockState(pos);
-            if (!state.isAir() && target.state() != state && !cells.containsKey(pos)) {
-                Clearance.Finding finding = clearance.inspect(pos);
-                obstacles.putIfAbsent(pos, finding.risk() == null ? "excavation_required" : finding.risk());
+            inspectExplicitTargetClearance(target.world(), target.state(), clearance, survey, cells, obstacles);
+            if (target.paired()) {
+                BuildPlan.Target upper = plan.at(target.world().above());
+                BlockState upperExpected = upper != null ? upper.state() : ProjectBlocks.otherHalf(target.state());
+                inspectExplicitTargetClearance(target.world().above(), upperExpected, clearance, survey, cells, obstacles);
             }
         }
         if (!Clearance.limited(cells)) {
@@ -290,44 +293,85 @@ final class ConstructionService {
         return cells;
     }
 
+    private void inspectExplicitTargetClearance(BlockPos pos, BlockState desired, Clearance clearance,
+                                                BuildSite.Box survey, Map<BlockPos, BlockState> cells,
+                                                Map<BlockPos, String> obstacles) {
+        if (!site.canWorkAt(level, pos)) {
+            obstacles.put(pos, "site_not_loaded");
+            return;
+        }
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir() || matches(state, desired) || cells.containsKey(pos)) {
+            return;
+        }
+        Clearance.Finding finding = clearance.inspect(pos);
+        if (finding.risk() == null && !finding.cells().isEmpty()
+                && finding.cells().stream().allMatch(affected -> survey.contains(affected)
+                        && site.canWorkAt(level, affected)
+                        && isAutoMergeableGroundCover(level.getBlockState(affected)))) {
+            cells.putAll(clearance.states(finding));
+            return;
+        }
+        obstacles.putIfAbsent(pos, finding.risk() == null ? "excavation_required" : finding.risk());
+    }
+
+    private static boolean isAutoMergeableGroundCover(BlockState state) {
+        if (state == null || state.isAir() || Clearance.managed(state) || !state.getFluidState().isEmpty()
+                || WorldObservation.hazard(state)) {
+            return false;
+        }
+        if (state.is(Blocks.SNOW) || Clearance.kind(state).equals("vegetation")) {
+            return true;
+        }
+        var key = ForgeRegistries.BLOCKS.getKey(state.getBlock());
+        return key != null && SimPhysics.isReplaceableGroundCoverId(key.toString());
+    }
+
     private boolean clearanceAllowed(BlockState state) {
         return switch (Clearance.kind(state)) {
             case "vegetation" -> true;
             case "soil", "stone" -> !site.worksite().mode().equals("auto");
             case "logs", "leaves" -> site.worksite().mode().equals("trees");
-            default -> false;
+            default -> state.is(Blocks.SNOW);
         };
     }
 
     private void checkTerrainSupport(BuildPlan plan, Set<BlockPos> cleared, Map<BlockPos, String> obstacles) {
-        Set<BlockPos> attached = new HashSet<>();
-        var queue = new java.util.ArrayDeque<BlockPos>();
+        Map<SimPos, SimBlockState> planned = new LinkedHashMap<>(plan.targets().size() * 2);
         for (BuildPlan.Target target : plan.targets()) {
-            if (obstacles.containsKey(target.world())) continue;
-            for (Direction side : Direction.values()) {
-                BlockPos neighbor = target.world().relative(side);
-                if (!level.hasChunkAt(neighbor) || cleared.contains(neighbor) || plan.at(neighbor) != null) continue;
-                BlockState state = level.getBlockState(neighbor);
-                if (state.getFluidState().isEmpty() && !WorldObservation.hazard(state)
-                        && state.isFaceSturdy(level, neighbor, side.getOpposite())) {
-                    attached.add(target.world());
-                    queue.add(target.world());
-                    break;
-                }
+            if (obstacles.containsKey(target.world())) {
+                continue;
             }
-        }
-        while (!queue.isEmpty()) {
-            BlockPos pos = queue.removeFirst();
-            for (Direction side : Direction.values()) {
-                BlockPos next = pos.relative(side);
-                if (plan.at(next) != null && !obstacles.containsKey(next) && attached.add(next)) {
-                    queue.addLast(next);
-                }
+            SimBlockState simState = SimBlockState.fromJson(Wire.state(target.state()));
+            if (target.state().getBlock() instanceof FallingBlock && !simState.isGravityBlock()) {
+                simState = SimBlockState.of("minecraft:sand", simState.properties());
             }
+            BlockPos wp = target.world();
+            planned.put(new SimPos(wp.getX(), wp.getY(), wp.getZ()), simState);
         }
-        for (BuildPlan.Target target : plan.targets()) {
-            if (!attached.contains(target.world())) obstacles.putIfAbsent(target.world(), "terrain_unsupported");
-        }
+        Set<SimPos> clearedSim = new HashSet<>(cleared.size() * 2);
+        cleared.forEach(p -> clearedSim.add(new SimPos(p.getX(), p.getY(), p.getZ())));
+        Map<SimPos, String> violations = SimPhysics.checkStructuralSupport(
+                planned,
+                clearedSim,
+                (neighbor, faceTowardTarget) -> {
+                    BlockPos nb = new BlockPos(neighbor.x(), neighbor.y(), neighbor.z());
+                    Direction mcDir = switch (faceTowardTarget) {
+                        case DOWN -> Direction.DOWN;
+                        case UP -> Direction.UP;
+                        case NORTH -> Direction.NORTH;
+                        case SOUTH -> Direction.SOUTH;
+                        case WEST -> Direction.WEST;
+                        case EAST -> Direction.EAST;
+                    };
+                    return level.hasChunkAt(nb)
+                            && level.getBlockState(nb).getFluidState().isEmpty()
+                            && !WorldObservation.hazard(level.getBlockState(nb))
+                            && level.getBlockState(nb).isFaceSturdy(level, nb, mcDir);
+                },
+                SimPhysics.DEFAULT_MAX_CANTILEVER_SPAN
+        );
+        violations.forEach((sp, code) -> obstacles.putIfAbsent(new BlockPos(sp.x(), sp.y(), sp.z()), code));
     }
 
     private InitialBuild validateInitial(JsonObject payload, boolean reportObstacles, boolean surveyed,
@@ -1028,7 +1072,7 @@ final class ConstructionService {
 
     private ChangeReview review(BuildPlan next) {
         site.requireLoaded(level);
-        ChangeReview check = ChangeReview.inspect(level, site, current.plan, next, current.snapshot, step -> {
+        ChangeReview check = ChangeReview.inspect(level, site, current.plan, next, current.snapshot, current.scaffolds.keySet(), step -> {
             if (next.terrain() != null && step.remove() && !current.snapshot.owns(step.pos())) {
                 throw Wire.conflict("terrain_clearance_changed", "现场有未批准的新增障碍。");
             }
@@ -1187,6 +1231,7 @@ final class ConstructionService {
             current.reason = null;
             return;
         }
+        rotateDeferrableShortages(current.supply.owner);
         JsonObject stock = materials(current.supply.owner);
         boolean missing = Warehouse.missing(stock);
         if (nextSupplyMissing(current.supply.owner)) {
@@ -1205,6 +1250,70 @@ final class ConstructionService {
             current.reason = null;
             current.supply.phase = missing ? "working" : "ready";
         }
+    }
+
+    boolean skipShortageFurnishings(UUID owner) {
+        if (current == null || current.supply == null || !ownsSupply(owner)) {
+            return false;
+        }
+        boolean rotated = rotateDeferrableShortages(owner);
+        if (current.state == State.PAUSED && "awaiting_materials".equals(current.reason)
+                && !nextSupplyMissing(owner)) {
+            worker.halt();
+            checkSupply();
+            schedule();
+            persist();
+        }
+        return rotated;
+    }
+
+    private boolean rotateDeferrableShortages(UUID owner) {
+        if (current == null || current.supply == null || current.cursor >= current.steps.size()
+                || current.needsScaffoldDirt) {
+            return false;
+        }
+        List<WorkStep> buildable = new ArrayList<>();
+        List<WorkStep> shortageDeferred = new ArrayList<>();
+        int idx = current.cursor;
+        while (idx < current.steps.size()) {
+            WorkStep step = current.steps.get(idx);
+            boolean pairedDoor = !step.remove() && step.target().paired()
+                    && idx + 1 < current.steps.size()
+                    && current.steps.get(idx + 1).pos().equals(step.pos().above());
+            boolean stepMissing = !step.remove() && !worker.hasSupply(step)
+                    && Warehouse.missing(supplySummary(owner, List.of(step), 0));
+            if (stepMissing && step.stepContract().deferOnShortage()) {
+                shortageDeferred.add(step);
+                if (pairedDoor) {
+                    shortageDeferred.add(current.steps.get(idx + 1));
+                    idx += 2;
+                } else {
+                    idx++;
+                }
+            } else {
+                buildable.add(step);
+                if (pairedDoor) {
+                    buildable.add(current.steps.get(idx + 1));
+                    idx += 2;
+                } else {
+                    idx++;
+                }
+            }
+        }
+        current.deferredShortageCount = shortageDeferred.size();
+        if (shortageDeferred.isEmpty() || buildable.isEmpty()) {
+            return false;
+        }
+        List<WorkStep> reordered = new ArrayList<>(current.steps.size());
+        reordered.addAll(current.steps.subList(0, current.cursor));
+        reordered.addAll(buildable);
+        reordered.addAll(shortageDeferred);
+        if (reordered.equals(current.steps)) {
+            return false;
+        }
+        current.planning.invalidate("shortage_furnishing_deferred");
+        current.steps = List.copyOf(reordered);
+        return true;
     }
 
     private boolean nextSupplyMissing(UUID owner) {
@@ -1344,8 +1453,11 @@ final class ConstructionService {
 
     private void scheduleAfter(WorkStep previous) {
         WorkStep next = current.steps.get(current.cursor);
-        boolean adjacent = (current.plan.optimizedCottage() || current.plan.voxel()) && !previous.remove() && !next.remove()
-                && next.before().isAir() && previous.pos().distSqr(next.pos()) <= 2;
+        boolean sameCluster = previous.stepContract().clusterId() != null
+                && previous.stepContract().clusterId().equals(next.stepContract().clusterId());
+        boolean adjacent = !previous.remove() && !next.remove() && next.before().isAir()
+                && (sameCluster && previous.pos().distSqr(next.pos()) <= 25
+                || (current.plan.optimizedCottage() || current.plan.voxel()) && previous.pos().distSqr(next.pos()) <= 2);
         current.nextTick = level.getGameTime() + (adjacent ? NEARBY_PLACEMENT_INTERVAL_TICKS : ACTION_INTERVAL_TICKS);
     }
 
@@ -1608,7 +1720,10 @@ final class ConstructionService {
                 checkpoint();
                 return;
             }
-            if (Warehouse.carried(worker.inventory()).getOrDefault(net.minecraft.world.item.Items.DIRT, 0) < dirt.size()) {
+            int carriedDirt = Warehouse.carried(worker.inventory()).getOrDefault(net.minecraft.world.item.Items.DIRT, 0);
+            int chestDirt = Warehouse.stocked(Warehouse.scan(level, site, warehouses.get(current.supply.owner)))
+                    .getOrDefault(net.minecraft.world.item.Items.DIRT, 0);
+            if (carriedDirt < dirt.size() && (carriedDirt == 0 || chestDirt > 0)) {
                 resupply(dirt, 0);
                 return;
             }
@@ -1619,8 +1734,14 @@ final class ConstructionService {
         if (!level.hasChunkAt(step.pos())) {
             throw Wire.conflict("site_not_loaded", "请走近下一段工地。");
         }
-        if (current.scaffolds.containsKey(step.pos())) {
-            if (!worker.cleanScaffolds()) {
+        BlockPos secondaryPos = step.secondary();
+        if (current.scaffolds.containsKey(step.pos())
+                || (secondaryPos != null && current.scaffolds.containsKey(secondaryPos))) {
+            BlockPos blockedByScaffold = current.scaffolds.containsKey(step.pos()) ? step.pos() : secondaryPos;
+            boolean reclaimed = worker instanceof FakePlayersWorker fpWorker
+                    ? fpWorker.reclaimScaffoldFor(blockedByScaffold)
+                    : worker.cleanScaffolds();
+            if (!reclaimed) {
                 checkpoint();
                 return;
             }
@@ -1665,6 +1786,14 @@ final class ConstructionService {
                 step = live;
             }
             if (current.supply != null && !worker.hasSupply(step)) {
+                if (step.stepContract().deferOnShortage()
+                        && Warehouse.missing(supplySummary(current.supply.owner, List.of(step), 0))
+                        && rotateDeferrableShortages(current.supply.owner)) {
+                    worker.halt();
+                    schedule();
+                    checkpoint();
+                    return;
+                }
                 resupply(current.steps, current.cursor);
                 return;
             }
@@ -1728,6 +1857,9 @@ final class ConstructionService {
             }
         }
         current.cursor++;
+        if (current.deferredShortageCount > 0) {
+            current.deferredShortageCount = Math.min(current.deferredShortageCount, current.steps.size() - current.cursor);
+        }
         current.deferred = 0;
         current.stepStarted = -1;
         current.approach = null;
@@ -1751,26 +1883,43 @@ final class ConstructionService {
 
     private void preferReachablePlacement() {
         var action = current.planning.action();
-        if (current.plan.terrain() == null || action == null || !action.kind().equals("execute_group")
-                || current.stepStarted >= 0 || current.deferred != 0 || current.approach != null) {
+        boolean brainGroup = action != null && action.kind().equals("execute_group");
+        if (current.stepStarted >= 0 || current.deferred != 0 || current.approach != null) {
             return;
         }
         WorkStep first = current.steps.get(current.cursor);
-        if (first.remove() || first.target().paired() || first.target().upper() || first.target().light() || worker.canPlaceHere(first)) {
+        boolean clustered = first.stepContract().clusterId() != null;
+        if (!clustered && (current.plan.terrain() == null || !brainGroup)) {
             return;
         }
-        int end = Math.min(action.end(), current.cursor + 96);
-        for (int i = current.cursor + 1; i < end; i++) {
+        if (first.remove() || first.target().paired() || first.target().upper() || first.target().light()
+                || worker.position() == null || worker.canPlaceHere(first)) {
+            return;
+        }
+        int maxLookahead = brainGroup ? Math.min(action.end(), current.cursor + 96)
+                : Math.min(current.steps.size(), current.cursor + 32);
+        for (int i = current.cursor + 1; i < maxLookahead; i++) {
             WorkStep step = current.steps.get(i);
-            if (step.remove() || step.pos().getY() != first.pos().getY() || step.target().light()) {
+            if (step.remove() || step.target().light()) {
                 break;
             }
-            if (step.after() != first.after() || step.target().paired() || step.target().upper() || current.scaffolds.containsKey(step.pos())
+            if (clustered) {
+                if (step.stepContract().phase() != first.stepContract().phase()
+                        || !first.stepContract().clusterId().equals(step.stepContract().clusterId())) {
+                    break;
+                }
+            } else if (step.pos().getY() != first.pos().getY()) {
+                break;
+            }
+            if ((!clustered && step.after() != first.after()) || step.target().paired() || step.target().upper()
+                    || current.scaffolds.containsKey(step.pos())
                     || !site.canWorkAt(level, step.pos()) || !level.getBlockState(step.pos()).isAir()
-                    || !BlockPos.containing(worker.position()).closerThan(step.pos(), 5) || !worker.canPlaceHere(step)) {
+                    || !BlockPos.containing(worker.position()).closerThan(step.pos(), 5)
+                    || (current.supply != null && !worker.hasSupply(step))
+                    || !worker.canPlaceHere(step)) {
                 continue;
             }
-            // Preserve the model's group and layer. Finish visible placements from the current footing.
+            // Finish visible placements in the current 5x4x5 reach cluster before stepping away.
             List<WorkStep> queue = new ArrayList<>(current.steps);
             queue.add(current.cursor, queue.remove(i));
             current.steps = List.copyOf(queue);
@@ -1783,9 +1932,30 @@ final class ConstructionService {
         if (wanted.isAir()) {
             return actual.isAir();
         }
-        var shape = net.minecraft.world.level.block.state.properties.BlockStateProperties.STAIRS_SHAPE;
-        return actual == wanted || actual.is(wanted.getBlock()) && actual.hasProperty(shape)
-                && wanted.hasProperty(shape) && actual.setValue(shape, wanted.getValue(shape)) == wanted;
+        if (actual == wanted) {
+            return true;
+        }
+        if (!actual.is(wanted.getBlock())) {
+            return false;
+        }
+        var key = ForgeRegistries.BLOCKS.getKey(wanted.getBlock());
+        String blockId = key != null ? key.toString() : "";
+        if (!ConnectedStateMatcher.isConnectedJoinBlockId(blockId)) {
+            return false;
+        }
+        BlockState aligned = actual;
+        for (var property : actual.getProperties()) {
+            if (ConnectedStateMatcher.isIgnorableJoinProperty(blockId, property.getName())) {
+                aligned = alignPropertyValue(aligned, wanted, property);
+            }
+        }
+        return aligned == wanted;
+    }
+
+    private static <T extends Comparable<T>> BlockState alignPropertyValue(
+            BlockState actual, BlockState wanted,
+            net.minecraft.world.level.block.state.properties.Property<T> property) {
+        return actual.setValue(property, wanted.getValue(property));
     }
 
     private void replaceNext(WorkStep step) {
@@ -1801,15 +1971,18 @@ final class ConstructionService {
         List<WorkStep> early = new ArrayList<>(current.steps.subList(0, current.cursor));
         List<WorkStep> delayed = new ArrayList<>();
         List<WorkStep> above = new ArrayList<>();
-        // Finish the lower placement layer before its roof, then install its light fixtures.
+        // Preserve phase ordering first, then finish lower placement layers before upper ones.
         ConstructionPlanning.Action action = current.planning.action();
         int end = action == null ? current.steps.size() : action.end();
+        boolean phased = !step.stepContract().isDefault();
         for (WorkStep pending : current.steps.subList(current.cursor, end)) {
             if (pending.pos().equals(step.pos())) {
                 delayed.add(pending);
             } else if (!step.remove() && !pending.remove()
-                    && (pending.target().light() && !step.target().light()
-                    || pending.target().light() == step.target().light() && pending.pos().getY() > step.pos().getY())) {
+                    && (phased
+                        ? pending.stepContract().phase().ordinal() > step.stepContract().phase().ordinal()
+                        : (pending.target().light() && !step.target().light()
+                           || pending.target().light() == step.target().light() && pending.pos().getY() > step.pos().getY()))) {
                 above.add(pending);
             } else {
                 early.add(pending);
@@ -2020,7 +2193,9 @@ final class ConstructionService {
             BlockState actual = level.getBlockState(target.world());
             JsonObject row = difference(target.world(), target.state(), actual);
             states.add(row);
-            if (current.plan.sourceProject() != null || terrain != null ? actual == target.state() : matches(actual, target.state())) {
+            if (current.plan.sourceProject() != null
+                    ? (actual == target.state() || target.matches(actual))
+                    : matches(actual, target.state())) {
                 matched++;
                 if (terrain != null && terrain.foundation().contains(target.world())) foundationMatched++;
             } else if (inspected == null || inspected.contains(target.world())) {

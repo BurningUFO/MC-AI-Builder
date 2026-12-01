@@ -83,7 +83,7 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
                         Math.min(high.getY(), mark.getY() + ABOVE), Math.min(high.getZ(), mark.getZ() + RADIUS)));
     }
 
-    private static boolean ground(ServerLevel level, BlockPos pos, BlockState state) {
+    static boolean ground(ServerLevel level, BlockPos pos, BlockState state) {
         return (BuildTerrain.NATURAL_SUPPORTS.contains(state.getBlock()) || state.is(BlockTags.DIRT)
                 || state.is(BlockTags.BASE_STONE_OVERWORLD) || state.is(BlockTags.SAND)
                 || state.is(net.minecraft.world.level.block.Blocks.GRAVEL))
@@ -177,6 +177,7 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
             standable.add(standRow.toString());
         }
         JsonObject data = new JsonObject();
+        data.add("site_origin", Wire.position(mark));
         data.add("min", Wire.position(box.min().subtract(mark)));
         data.add("max", Wire.position(box.max().subtract(mark)));
         data.add("surface_y", heights);

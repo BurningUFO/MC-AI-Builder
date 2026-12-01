@@ -112,6 +112,15 @@ final class ConstructionJob {
         if (deferredShortageCount > 0) {
             job.addProperty("deferred_shortage_count", deferredShortageCount);
         }
+        if (cursor < steps.size()) {
+            WorkStep nextStep = steps.get(cursor);
+            if (!nextStep.remove()) {
+                job.addProperty("current_phase", nextStep.stepContract().phase().name());
+                if (nextStep.stepContract().clusterId() != null) {
+                    job.addProperty("current_cluster_id", nextStep.stepContract().clusterId());
+                }
+            }
+        }
         job.addProperty("reopened", reopened);
         job.addProperty("temporary_blocks", scaffolds.size());
         if (autonomous) {

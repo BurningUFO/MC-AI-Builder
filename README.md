@@ -11,9 +11,9 @@ MC Builder 是 Minecraft Java 1.20.1 Forge 的建筑伙伴。它能根据附近�
 ## 在游戏里使用
 
 1. 在真实世界副本里用 `/architect site area 30x30` 或 `@Builder 以我为中心 30x30` 标记工作区，再点聊天里的「批准施工区」。`/architect site look 30x30` 以视线为中心。两个命令都支持在尺寸后指定高度。
-2. 说 `@Builder 帮我在眼前这块地盖一个带烟囱的小木屋，用深色橡木风格`。Builder 会给出方案和耗材。可以继续讨论改图，也可以回复「建吧」「可以」「批准」或点击批准。
-3. 把材料放进附近的箱子、大箱子或木桶，再说「材料齐了」，也可使用 `/architect supply`。Builder 会盘点施工区及共享位置周围 16 格，按需搬运。缺料时会列出缺口，补齐后告诉它即可继续。
-4. Builder 可以在批准区域内清理普通地形、回收掉落物和拆除自己的临时垫脚块。容器、红石、床、传送门和用 `/architect site protect` 标记的位置受保护。施工中可用 `/architect pause`、`/architect resume` 或 `/architect cancel`。
+2. 直接用统一自然语言入口 `@Builder` 提需求（例如 `@Builder 在这片山坡上帮我建一座带圆塔的错层庄园` 或 `@Builder 帮我在眼前这块地盖一个深色橡木小木屋`），无需强行区分 `/architect design` 或 `/architect survey`。Builder 会结合 `WorldDigest` 自动识别平地或山地高差，在生成前盘点 16 格内供料箱做到「看米下锅」，并经毫秒级 `SpatialLinter` 空间与悬挑预检后给出虚影、耗材摘要与可点击审批按钮（`ChatActionEnvelope`）。
+3. 把材料放进附近的箱子、大箱子或木桶，可点击聊天按钮重扫供料、直接说「材料齐了」或使用 `/architect supply`。施工采用四阶段可达簇排程（基础阶梯 → 主体结构 → 屋面封顶 → 室内软装）：遇到书架等软装缺料会自动记入 `deferred` 延后队列，先把主体与屋顶 100% 封顶，补料后自动收尾，也可点击聊天按钮一键跳过缺货软装或批准替代材料。
+4. 施工中途无需重跑 `/architect design`，直接说 `@Builder 把圆塔的窗玻璃换成蓝色染色玻璃` 即可触发选择器秒级局部改图（V1 → V2），批准后自动热替换施工计划并 100% 继承已放置方块无缝续建。容器、红石、床、传送门和 `/architect site protect` 标记的位置受保护；施工中可用自然语言或 `/architect pause`、`/architect resume`、`/architect cancel` 控制。
 
 ## 工作区建筑项目
 
@@ -27,15 +27,15 @@ MC Builder 是 Minecraft Java 1.20.1 Forge 的建筑伙伴。它能根据附近�
 
 在启动器点 **选择世界** 可复制现有 BMC4 单人存档。进入 D 盘副本后，可以在游戏里用区域命令同时选出施工范围、出发点和建筑原点。 [真实世界副本指南](docs/archive/m5-b-guide.md) · [真实地形验收记录](docs/archive/m5-b-validation.md)
 
-M6 支持 NPC 第一人称主动观察及施工复查。使用 `/architect survey` 根据地形设计，或用 `/architect supervise` 在半程、异常和完工时复查。模型发出的修改候选仍需在游戏中批准。 [M6 游戏内体验指南](docs/archive/m6-guide.md) · [施工闭环验收](docs/archive/m6-d-validation.md)
+M6 支持 NPC 第一人称主动观察及施工复查。现可直接通过 `@Builder` 根据地形起伏自动进入山地/现场感知设计（保留 `/architect survey` 兼容子命令），或用 `/architect supervise` 在半程、异常和完工时复查。模型发出的修改候选仍需在游戏中批准。 [M6 游戏内体验指南](docs/archive/m6-guide.md) · [施工闭环验收](docs/archive/m6-d-validation.md)
 
-M7-A 支持带入口、窗组、屋顶和简单家具的三维单层住宅。使用 `/architect survey` 把现场地形和 NPC 视野纳入布局选择，并在 Blender 审阅外观与室内剖视。 [住宅体验指南](docs/archive/m7-a-guide.md) · [验收记录](docs/archive/m7-a-validation.md)
+M7-A 支持带入口、窗组、屋顶和简单家具的三维单层住宅。`@Builder`（及兼容命令 `/architect survey`）会把现场地形和 NPC 视野纳入布局选择，并在配置 Blender 时审阅外观与室内剖视。 [住宅体验指南](docs/archive/m7-a-guide.md) · [验收记录](docs/archive/m7-a-validation.md)
 
 M7-P 改进住宅的连续施工和分批供料。启动器可选开启并行规划，让 Codex 在 NPC 施工期间观察现场并调整下一个已批准的屋顶工作组。 [性能测量](docs/archive/m7-p-profiling.md) · [对照验收](docs/archive/m7-p-validation.md)
 
 M7-Q 可在已签署自主许可的 BMC4 副本工作区中批量清除普通植被、整理表层土石，并按许可处理确认的天然小树。玩家可预先标记保护区，Builder 将现场出现的重要资产汇总后询问。 [工作区使用与验证](docs/archive/m7-q-validation.md)
 
-M10 在获准的 BMC4 副本中使用 `/architect design <需求>`。Codex 根据 Forge 标记周围的真实高度、支撑和障碍设计建筑、永久基础与开挖范围，并审阅 Blender 正面、背面和适用的室内剖面。收到最终预览后可用 `@Builder` 指定局部修改，再用当前版本的按钮批准。Task Brain 管理批准计划中的场地处理、供料和施工。清障完成后也可用 `/architect design` 提议更换原目标格的材料或状态，经重新审阅后从已有施工进度继续。 [M10 实机验收记录](docs/archive/m10-evidence.json)
+M10 / V1 支持复杂山地庄园全生命周期闭环：在获准的 BMC4 副本中直接用 `@Builder <需求>`（兼容 `/architect design <需求>`）即可根据真实高差、支撑、箱内库存与障碍生成建筑、永久基础与开挖范围，并经 `SpatialLinter` 预检动线与悬挑。收到预览后，无论在审阅期还是已开工建造中途，都可直接用 `@Builder` 自然语言提出局部改图（如通过 `replace_blocks` 选择器秒级替换圆塔窗玻璃），批准后热更新施工计划并继承全部已建方块继续封顶。 [M10 实机验收记录](docs/archive/m10-evidence.json)
 
 施工 NPC 可由授权玩家用 `/architect observe` 观察第一人称视角。图像与姿态元数据保存到本地缓存，并与同一观测 ID 的局部 Forge 样本配对。 [NPC 观测说明](docs/archive/m6-a-validation.md) · [视觉与世界状态](docs/archive/m6-b-validation.md)
 
@@ -43,7 +43,20 @@ M10 在获准的 BMC4 副本中使用 `/architect design <需求>`。Codex 根�
 
 ## 快速验证
 
-在 Windows 的仓库根目录运行。准备 Python 3.13、Java 17 JDK 和已经安装的 PCL Forge 1.20.1 实例。将 `$instance` 设为该实例的版本目录。
+### 纯 CPU 离线闭环验证（无需启动 Minecraft、GPU/Blender 或外部 LLM API）
+
+在仓库根目录准备 Python 3.13（`.venv`）与 Java 17 JDK，设置 `MC_AI_BUILDER_RENDER_MODE=skip` 即可离线完成 Forge Mod 编译、Java 具身施工仿真单测与 Python 全链路（含 M11《折岚庄园》跨端热改图与缺料封顶闭环）单测：
+
+~~~powershell
+$env:MC_AI_BUILDER_RENDER_MODE = 'skip'
+& .\tools\m1.ps1 Build -Offline
+& .\tools\m1.ps1 Test
+& .\.venv\Scripts\python.exe -B -m unittest discover -s tests -p 'test_*.py'
+~~~
+
+### 实机集成烟测
+
+需要连同真实 Minecraft 客户端与 BMC4 实例验证时，将 `$instance` 设为已安装的 PCL Forge 1.20.1 实例版本目录：
 
 ~~~powershell
 py -3.13 -m venv .venv

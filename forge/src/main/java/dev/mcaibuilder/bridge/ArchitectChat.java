@@ -25,7 +25,8 @@ import java.util.regex.Pattern;
 
 @Mod.EventBusSubscriber(modid = ForgeBridge.MOD_ID, value = Dist.CLIENT)
 final class ArchitectChat {
-    private static final Pattern MENTION = Pattern.compile("^@builder(?:\\s+|$)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern MENTION = Pattern.compile("^@builder(?:[\\s,，:：]+|$)", Pattern.CASE_INSENSITIVE);
+    private static final int MAX_CHAT_REQUEST_LENGTH = 600;
     private static final KeyMapping MODE = new KeyMapping("key.mcaibuilder.conversation", KeyConflictContext.IN_GAME,
             KeyModifier.ALT, InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_B, "key.categories.mcaibuilder");
 
@@ -101,8 +102,9 @@ final class ArchitectChat {
             return;
         }
         String request = addressed ? text.substring(target.end()).strip() : text;
-        if (request.isBlank() || request.length() > 240) {
-            notify(client, "请输入 1–240 个字符的建筑需求。");
+        if (request.isBlank() || request.length() > MAX_CHAT_REQUEST_LENGTH
+                || request.chars().anyMatch(ch -> ch < 32 || ch == 127)) {
+            notify(client, "请输入 1–600 个字符的建筑需求。");
             return;
         }
         connection.sendCommand("architect ask " + request);

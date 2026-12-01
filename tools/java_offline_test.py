@@ -61,24 +61,39 @@ def offline_classpath_jars() -> list[Path]:
     return jars
 
 
-def ensure_main_classes(javac: Path, jars: list[Path]) -> Path:
-    if MAIN_CLASSES.is_dir() and any(MAIN_CLASSES.rglob("*.class")):
-        return MAIN_CLASSES
+def offline_pure_sources() -> list[Path]:
+    return [
+        *sorted((MAIN_SRC / "dev" / "mcaibuilder" / "bridge" / "contracts").glob("*.java")),
+        *sorted((MAIN_SRC / "dev" / "mcaibuilder" / "bridge" / "sim").glob("*.java")),
+        MAIN_SRC / "dev" / "mcaibuilder" / "bridge" / "TerrainTraits.java",
+    ]
+
+
+def ensure_main_classes(javac: Path, jars: list[Path]) -> list[Path]:
+    pure_sources = [src for src in offline_pure_sources() if src.is_file()]
+    has_gradle_classes = MAIN_CLASSES.is_dir() and any(MAIN_CLASSES.rglob("*.class"))
+    if has_gradle_classes:
+        stale = False
+        for src in pure_sources:
+            rel_class = MAIN_CLASSES / src.relative_to(MAIN_SRC).with_suffix(".class")
+            if not rel_class.is_file() or src.stat().st_mtime_ns > rel_class.stat().st_mtime_ns:
+                stale = True
+                break
+        if not stale:
+            return [MAIN_CLASSES]
+
     if FALLBACK_MAIN_CLASSES.exists():
         shutil.rmtree(FALLBACK_MAIN_CLASSES)
     FALLBACK_MAIN_CLASSES.mkdir(parents=True, exist_ok=True)
-    pure_sources = [
-        *sorted((MAIN_SRC / "dev" / "mcaibuilder" / "bridge" / "contracts").glob("*.java")),
-        MAIN_SRC / "dev" / "mcaibuilder" / "bridge" / "TerrainTraits.java",
-    ]
-    cp = os.pathsep.join(str(j) for j in jars)
+    cp_entries = [*( [str(MAIN_CLASSES)] if has_gradle_classes else [] ), *(str(j) for j in jars)]
+    cp = os.pathsep.join(cp_entries)
     subprocess.run(
         [str(javac), "-encoding", "UTF-8", "--release", "17", "-cp", cp, "-d", str(FALLBACK_MAIN_CLASSES),
-         *(str(src) for src in pure_sources if src.is_file())],
+         *(str(src) for src in pure_sources)],
         cwd=ROOT,
         check=True,
     )
-    return FALLBACK_MAIN_CLASSES
+    return [FALLBACK_MAIN_CLASSES, MAIN_CLASSES] if has_gradle_classes else [FALLBACK_MAIN_CLASSES]
 
 
 def run_offline_java_tests(java_home: Path | None = None) -> int:
@@ -93,13 +108,13 @@ def run_offline_java_tests(java_home: Path | None = None) -> int:
         raise RuntimeError(f"No Java test sources found in {TEST_SRC}")
 
     jars = offline_classpath_jars()
-    main_dir = ensure_main_classes(javac, jars)
+    main_dirs = ensure_main_classes(javac, jars)
 
     if TEST_CLASSES.exists():
         shutil.rmtree(TEST_CLASSES)
     TEST_CLASSES.mkdir(parents=True, exist_ok=True)
 
-    compile_cp = os.pathsep.join([str(main_dir), *(str(j) for j in jars)])
+    compile_cp = os.pathsep.join([*(str(d) for d in main_dirs), *(str(j) for j in jars)])
     subprocess.run(
         [str(javac), "-encoding", "UTF-8", "--release", "17", "-cp", compile_cp, "-d", str(TEST_CLASSES),
          *(str(src) for src in test_sources)],
@@ -121,7 +136,7 @@ def run_offline_java_tests(java_home: Path | None = None) -> int:
     tmp_dir.mkdir(parents=True, exist_ok=True)
     home_dir.mkdir(parents=True, exist_ok=True)
 
-    run_cp = os.pathsep.join([str(TEST_CLASSES), str(main_dir), *(str(j) for j in jars)])
+    run_cp = os.pathsep.join([str(TEST_CLASSES), *(str(d) for d in main_dirs), *(str(j) for j in jars)])
     env = dict(os.environ)
     env.pop("JAVA_TOOL_OPTIONS", None)
     result = subprocess.run(

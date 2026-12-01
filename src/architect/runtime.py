@@ -28,11 +28,29 @@ from src.core.building import Building, write_json
 from src.core.contracts import ChatActionButton, ChatActionEnvelope
 from src.renderers.revision_preview import resolve_render_mode
 from src.renderers.views import preview_for
-from src.architect import feedback, planning, surgical, survey, terrain_design
+from src.architect import feedback, persona, planning, surgical, survey, terrain_design
 from src.architect.telemetry import Trace, timed
 
 PREVIEW_ACTIONS = {"preview_design", "review_changes", "request_approval"}
 STATUS_ACTIONS = {"get_build_status", "get_construction_progress"}
+READ_ONLY_OR_CONTROL_RE = re.compile(
+    r"(?is)^(?:你好|您好|哈喽|嗨|在吗|hi|hello)[!！。？? ]*$"
+    r"|^(?:暂停|停工|停一下|继续|恢复施工|取消|取消施工|pause|resume|cancel)[!！。 ]*$"
+    r"|(?:能做什么|介绍一下|what can you|capabilities|有哪些.*(?:项目|建筑)|项目库|list projects)"
+)
+PURE_QUERY_RE = re.compile(
+    r"(?is)(?:进度|施工状态|建到哪|完成了吗|多少步|多少格|progress|status|还缺|缺多少|缺什么|材料够|盘点.*箱子|material shortage)"
+)
+REVISION_INTENT_RE = re.compile(
+    r"(?is)(?:改|换|替换|调整|换成|改成|设为|重做|拓宽|加宽|加高|降低|去掉|删掉|移开|补上|增加|加上"
+    r"|窗户|玻璃|屋顶|外墙|墙面|台阶|楼梯|入口|大门|圆塔|塔楼|阳台|栏杆|烟囱"
+    r"|replace|swap|change|revise|modify|adjust)"
+)
+NEW_BUILD_INTENT_RE = re.compile(
+    r"(?is)(?:建|盖|造|修|搭|设计|规划|来一(?:座|栋|间|个)|想要一(?:座|栋|间|个)"
+    r"|庄园|别墅|木屋|小屋|住宅|房子|民居|城堡|塔楼|哨塔|圆塔|钟楼|凉亭|阁楼|院落|山居|工坊|仓库|书院"
+    r"|manor|villa|house|cabin|cottage|tower|pavilion|castle|build|design)"
+)
 PRIVATE_TEXT = re.compile(
     r'''(?ix)
        (?:[A-Z]:[\\/]|\\\\[^\\\s]+\\)[^\r\n,，;；。"'<>]*
@@ -138,6 +156,11 @@ class SessionStore:
                 CREATE TABLE IF NOT EXISTS task_memory (
                     session TEXT NOT NULL, job TEXT NOT NULL, decisions TEXT NOT NULL, PRIMARY KEY (session, job)
                 );
+                CREATE TABLE IF NOT EXISTS blocker_alerts (
+                    session TEXT NOT NULL, job TEXT NOT NULL, cursor INTEGER NOT NULL,
+                    category TEXT NOT NULL, count INTEGER NOT NULL, message TEXT,
+                    PRIMARY KEY (session, job, cursor, category)
+                );
             """)
             if not any(row[1] == "reply" for row in db.execute("PRAGMA table_info(turns)")):
                 db.execute("ALTER TABLE turns ADD COLUMN reply TEXT")
@@ -150,6 +173,21 @@ class SessionStore:
         return json.loads(row[0]) if row else None
 
     @local_db
+    def latest_building_design(self, db, building_id, version=None):
+        if version is not None:
+            exact = db.execute(
+                "SELECT spec FROM designs WHERE building = ? AND version = ?",
+                (building_id, version),
+            ).fetchone()
+            if exact:
+                return json.loads(exact[0])
+        row = db.execute(
+            "SELECT spec FROM designs WHERE building = ? ORDER BY version DESC LIMIT 1",
+            (building_id,),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @local_db
     def next_version(self, db, building_id, from_version):
         largest, = db.execute("SELECT max(version) FROM designs WHERE building = ?", (building_id,)).fetchone()
         return max(largest or 0, from_version) + 1
@@ -157,7 +195,8 @@ class SessionStore:
     @local_db
     def reserve(self, db, plan_id, building_id, from_version, model, origin, rotation, parameters, action, *,
                 kind="window_wall", footing=None, worksite_order=None, edits=(), project_name=None, source_project=None,
-                goal="", player_update="", terrain=None, terrain_design=None):
+                goal="", player_update="", terrain=None, terrain_design=None,
+                schema_version=None, step_contracts=None):
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT spec FROM designs WHERE plan_id = ?", (plan_id,)).fetchone()
         if row:
@@ -167,7 +206,7 @@ class SessionStore:
         params = parameters if isinstance(parameters, dict) else asdict(parameters)
         plan = make_plan(model, building_id=building_id, version=version, origin=origin, rotation=rotation,
                          lighting=params.get("lighting", "none") != "none", localized=action == "surgical_edit",
-                         source_project=source_project)
+                         source_project=source_project, schema_version=schema_version, step_contracts=step_contracts)
         plan["plan_id"] = plan_id
         if worksite_order is not None:
             plan["worksite_order"] = worksite_order
@@ -192,16 +231,49 @@ class SessionStore:
         return spec
 
     @local_db
-    def dialog(self, db, player_id):
-        rows = db.execute("SELECT message, action, reply FROM turns WHERE player = ? ORDER BY rowid DESC LIMIT 4",
-                          (player_id,)).fetchall()
+    def dialog(self, db, player_id, limit=32):
+        rows = db.execute("SELECT rowid, message, action, reply FROM turns WHERE player = ? ORDER BY rowid DESC LIMIT ?",
+                          (player_id, limit)).fetchall()
+        ordered = list(reversed(rows))
+        if len(ordered) == limit:
+            first = db.execute("SELECT rowid, message, action, reply FROM turns WHERE player = ? ORDER BY rowid ASC LIMIT 1",
+                               (player_id,)).fetchone()
+            if first and first[0] != ordered[0][0]:
+                ordered = [first, *ordered[1:]]
         return [{"message": message, "action": action, **({"reply": reply} if reply else {})}
-                for message, action, reply in reversed(rows)]
+                for _, message, action, reply in ordered]
 
     @local_db
     def remember(self, db, request_id, player_id, message, action, reply=None):
         db.execute("INSERT OR IGNORE INTO turns (request_id, player, message, action, reply) VALUES (?, ?, ?, ?, ?)",
                    (request_id, player_id, message, action, reply))
+
+    @local_db
+    def record_blocker_alert(self, db, session, job, cursor, category, message=""):
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT count FROM blocker_alerts WHERE session = ? AND job = ? AND cursor = ? AND category = ?",
+            (session, job, cursor, category),
+        ).fetchone()
+        if row is None:
+            db.execute(
+                "INSERT INTO blocker_alerts (session, job, cursor, category, count, message) VALUES (?, ?, ?, ?, 1, ?)",
+                (session, job, cursor, category, message),
+            )
+            return True
+        db.execute(
+            "UPDATE blocker_alerts SET count = count + 1 WHERE session = ? AND job = ? AND cursor = ? AND category = ?",
+            (session, job, cursor, category),
+        )
+        return False
+
+    @local_db
+    def blocker_alert_count(self, db, session, job, cursor, category):
+        row = db.execute(
+            "SELECT count FROM blocker_alerts WHERE session = ? AND job = ? AND cursor = ? AND category = ?",
+            (session, job, cursor, category),
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     @local_db
     def task_memory(self, db, session, job):
@@ -321,6 +393,68 @@ def project_origin(model, context, rotation):
     origin = x - front_x, y, z - front_z
     return tuple(max(a, min(b, value)) for a, b, value in zip(first, last, origin, strict=True))
 
+class _InventoryAwareStoreProxy:
+    def __init__(self, store: SessionStore, fallback_id: str | None, fallback_spec: dict | None):
+        self._store = store
+        self._fallback_id = fallback_id
+        self._fallback_spec = fallback_spec
+
+    def design(self, plan_id):
+        found = self._store.design(plan_id)
+        if found is not None:
+            return found
+        if self._fallback_spec is not None and (
+            (self._fallback_id and plan_id == self._fallback_id)
+            or plan_id == (self._fallback_spec.get("plan") or {}).get("plan_id")
+        ):
+            return self._fallback_spec
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+
+class _InventoryAwareProviderProxy:
+    """Inject 16m chest inventory_digest & '看米下锅' guidance into terrain design contexts pre-generation."""
+
+    def __init__(self, provider, request: dict):
+        self._provider = provider
+        self._request = request
+
+    def terrain_with_metrics(self, purpose, payload, **kwargs):
+        if purpose in ("design", "edit") and isinstance(payload, dict):
+            inv = persona.resolve_inventory_digest(self._request)
+            guidance = persona.inventory_design_guidance(inv, self._request.get("available_mod_blocks", ()))
+            extra = {}
+            if inv is not None and "inventory_digest" not in payload:
+                extra["inventory_digest"] = inv.to_dict()
+            if guidance is not None and "inventory_guidance" not in payload:
+                extra["inventory_guidance"] = guidance
+            if "world_digest" in self._request and self._request["world_digest"] is not None and "world_digest" not in payload:
+                extra["world_digest"] = self._request["world_digest"]
+            if extra:
+                payload = {**payload, **extra}
+        return self._provider.terrain_with_metrics(purpose, payload, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._provider, name)
+
+
+class _InventoryAwareRuntimeProxy:
+    def __init__(self, runtime: "Runtime", request: dict, fallback_id: str | None = None, fallback_spec: dict | None = None):
+        self._runtime = runtime
+        self._request = request
+        self.provider = _InventoryAwareProviderProxy(runtime.provider, request)
+        self.store = _InventoryAwareStoreProxy(runtime.store, fallback_id, fallback_spec)
+
+    def review(self, *args, **kwargs):
+        kwargs.setdefault("request", self._request)
+        return self._runtime.review(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._runtime, name)
+
+
 class Runtime:
     def __init__(self, client, provider, store, instance, blender, *, render=preview_review, projects=None,
                  project_render=render_project, share_observations=False, parallel_planning=False,
@@ -342,6 +476,8 @@ class Runtime:
         self.preview_thread = None
         self.trace = Trace(store.root / "performance.jsonl")
         self.redactions = (client.token, getattr(provider, "key", None))
+        self.emitted_blocker_envelopes: list[ChatActionEnvelope] = []
+        self.suppressed_blocker_count: int = 0
 
     @staticmethod
     def conversation_key(request):
@@ -410,6 +546,89 @@ class Runtime:
             "nearby_blocks": [{"offset": cell["offset"], "id": cell["id"]} for cell in scene["cells"][:4]],
         })
 
+    def resolve_active_spec(self, request: dict) -> tuple[str | None, dict | None]:
+        """Resolve active draft or mid-construction job spec, eliminating the post-approval draft==null cliff."""
+        for candidate in (request.get("draft"), request.get("job")):
+            if not isinstance(candidate, dict):
+                continue
+            ident = candidate.get("plan_id") or candidate.get("job_id")
+            if ident:
+                spec = self.store.design(ident)
+                if spec is not None:
+                    return ident, spec
+            building_id = candidate.get("building_id")
+            if building_id:
+                spec = self.store.latest_building_design(building_id, candidate.get("building_version"))
+                if spec is not None:
+                    resolved_id = ident or (spec.get("plan") or {}).get("plan_id")
+                    return resolved_id, spec
+        return None, None
+
+    def coalesce_blocker_alert(self, offer: dict, task: dict | None, ending: str) -> tuple[bool, str, dict]:
+        """Circuit breaker: emit at most 1 player alert per (job_id, cursor, reason_category)."""
+        session = self.conversation_key(offer)
+        merged_task = task if isinstance(task, dict) else (offer.get("task") if isinstance(offer.get("task"), dict) else {})
+        job_id = str(offer.get("job_id") or merged_task.get("job_id") or "unknown")
+        cursor = int(merged_task.get("processed", 0) or 0)
+        total = int(merged_task.get("total", 0) or 0)
+        category = persona.normalize_blocker_category({**offer, "task": merged_task})
+        cleaned_ending = self.clean(ending)[:235]
+        first_alert = self.store.record_blocker_alert(session, job_id, cursor, category, cleaned_ending)
+        envelope = persona.compose_blocker_envelope(
+            job_id if job_id != "unknown" else None,
+            category,
+            cleaned_ending,
+            processed=cursor,
+            total=total,
+        )
+        final_reason = self.clean(envelope.reply_text)[:235]
+        if first_alert:
+            self.emitted_blocker_envelopes.append(envelope)
+            self.trace.emit("blocker_alert_emitted", job_id=job_id, cursor=cursor, category=category)
+            return True, final_reason, {
+                "chat_actions": [btn.to_dict() for btn in envelope.buttons],
+                "envelope": envelope.to_dict(),
+            }
+        self.suppressed_blocker_count += 1
+        self.trace.emit("blocker_alert_suppressed", job_id=job_id, cursor=cursor, category=category)
+        return False, final_reason, {}
+
+    def _infer_terrain_route(self, request: dict, message: str, active_spec: dict | None) -> str | None:
+        if any(request.get(flag) for flag in ("survey", "feedback", "retry_worksite", "event", "terrain_design")):
+            return None
+        if self.projects is not None and self.projects.conversation_intent(message) is not None:
+            return None
+        if READ_ONLY_OR_CONTROL_RE.search(message):
+            return None
+        if PURE_QUERY_RE.search(message) and not REVISION_INTENT_RE.search(message):
+            return None
+        can_terrain = (
+            callable(getattr(self.provider, "terrain_with_metrics", None))
+            and (self.blender is not None or resolve_render_mode(self.render_mode) in ("skip", "mock"))
+        )
+        if not can_terrain:
+            return None
+        is_terrain_spec = bool(
+            active_spec is not None
+            and ("terrain_design" in active_spec or (active_spec.get("plan") or {}).get("terrain"))
+        )
+        if is_terrain_spec and REVISION_INTENT_RE.search(message):
+            return "revise"
+        if active_spec is None and request.get("draft") is None and request.get("job") is None:
+            digest = persona.parse_world_digest(request.get("world_digest"))
+            relief = digest.elevation.relief if (digest is not None and digest.elevation is not None) else 0
+            if relief == 0 and isinstance(request.get("sites"), list):
+                for option in request["sites"]:
+                    for gap in option.get("foundation_gaps", ()):
+                        if isinstance(gap, list) and len(gap) == 3 and isinstance(gap[1], int):
+                            relief = max(relief, abs(gap[1]))
+            sloped = relief >= persona.SLOPED_RELIEF_THRESHOLD or (
+                relief >= 2 and bool(re.search(r"(?is)山|坡|错层|依山|台地|悬挑|slope|hill|mountain", message))
+            )
+            if sloped and NEW_BUILD_INTENT_RE.search(message):
+                return "new"
+        return None
+
     def language_context(self, request: dict, message: str) -> dict:
         context = {key: request[key] for key in ("dimension", "position", "facing", "suggested_origin",
                                                  "approved_area", "ground_near_anchor")}
@@ -429,20 +648,32 @@ class Runtime:
             rows = supply.get("requirements", {})
             context["supply"]["requirements"] = dict(sorted(rows.items(), key=lambda row: not row[1].get("missing"))[:16])
             context["supply"]["requirements_count"] = len(rows)
+        if "world_digest" in request and request["world_digest"] is not None:
+            digest = persona.parse_world_digest(request["world_digest"])
+            context["world_digest"] = digest.to_dict() if digest is not None else request["world_digest"]
+            inv = digest.inventory_digest if digest is not None else persona.resolve_inventory_digest(request)
+            guidance = persona.inventory_design_guidance(inv, request.get("available_mod_blocks", ()))
+            if guidance is not None:
+                context["inventory_guidance"] = guidance
+        elif "supply" in request and isinstance(request["supply"], dict) and request["supply"].get("warehouse_items"):
+            inv = persona.inventory_digest_from_supply(request["supply"])
+            guidance = persona.inventory_design_guidance(inv, request.get("available_mod_blocks", ()))
+            if guidance is not None:
+                context["inventory_guidance"] = guidance
         job = request.get("job")
-        visible = request.get("draft") or job
+        _, spec = self.resolve_active_spec(request)
         if job is not None:
-            context["construction"] = {key: job[key] for key in ("state", "building_version", "processed", "total")}
+            context["construction"] = {key: job[key] for key in ("state", "building_version", "processed", "total") if key in job}
+            if "placed" in job:
+                context["construction"]["placed"] = job["placed"]
             if "supply" in job:
                 context["construction"]["supply_phase"] = job["supply"]["phase"]
             context["task"] = self.task_context(request, request.get("task") or job)
-        if visible:
-            spec = self.store.design(visible.get("plan_id") or visible["job_id"])
-            if spec is not None:
-                plan = spec["plan"]
-                context["design"] = {"kind": spec.get("kind", "window_wall"), "version": plan["building_version"],
-                                     "parameters": spec["parameters"], "origin": plan["origin"],
-                                     "rotation": plan["rotation"]}
+        if spec is not None:
+            plan = spec["plan"]
+            context["design"] = {"kind": spec.get("kind", "window_wall"), "version": plan["building_version"],
+                                 "parameters": spec["parameters"], "origin": plan["origin"],
+                                 "rotation": plan["rotation"]}
         if "site_authorization" in request:
             anchor = request["suggested_origin"]
 
@@ -481,14 +712,19 @@ class Runtime:
         reply = None
         try:
             prepared = self.store.design(self.proposal_id(request_id))
+            active_id, active_spec = self.resolve_active_spec(request)
+            inferred_terrain = self._infer_terrain_route(request, message, active_spec)
+            if inferred_terrain is not None:
+                request = {**request, "terrain_design": inferred_terrain}
             if request.get("terrain_design"):
-                reply = terrain_design.handle(self, request, message, prepared)
+                view = _InventoryAwareRuntimeProxy(self, request, active_id, active_spec)
+                reply = terrain_design.handle(view, request, message, prepared)
                 action = "terrain_edit" if request["terrain_design"] == "revise" else "terrain_design"
             elif request.get("event") == "supply_update":
                 reply = self.material_reply(request, message)
                 action = "get_material_status"
             elif request.get("retry_worksite"):
-                self.review(request_id, "review", player_id=request["player_id"])
+                self.review(request_id, "review", player_id=request["player_id"], request=request)
                 action = "preview_design"
             elif request.get("feedback"):
                 action = feedback.check(self, request, message, prepared=prepared,
@@ -505,10 +741,11 @@ class Runtime:
                         action = "worksite_question" if request.get("worksite") else "unsuitable"
                     else:
                         spec = self.design(request, intent)
-                        self.review(request_id, "new", spec["plan"], observation_reason=reason, player_id=request["player_id"])
+                        self.review(request_id, "new", spec["plan"], observation_reason=reason,
+                                    player_id=request["player_id"], request=request)
                         action = intent["action"]
                 else:
-                    self.review(request_id, "new", prepared["plan"], player_id=request["player_id"])
+                    self.review(request_id, "new", prepared["plan"], player_id=request["player_id"], request=request)
                     action = prepared["action"]
             elif prepared is None:
                 context = self.language_context(request, message)
@@ -548,6 +785,8 @@ class Runtime:
 
     def material_reply(self, request, message):
         supply = request.get("supply", {})
+        inv = persona.resolve_inventory_digest(request)
+        avail_mods = request.get("available_mod_blocks", ())
         opening = ""
         try:
             intent = planning.decide(self, self.language_context(request, message), request=request)
@@ -557,8 +796,28 @@ class Runtime:
             raise
         except ModelError as error:
             opening = self.record_diagnostic(planning.error_code(error)).recovery
-        reply = safe_message(" ".join(filter(None, (opening, describe_supply(supply)))), self.redactions)
-        self.client.answer(request["request_id"], reply)
+        annotation = persona.format_inventory_annotation(supply, inv, avail_mods)
+        reply = safe_message(" ".join(filter(None, (opening, describe_supply(supply), annotation))), self.redactions)
+        target_id, _ = self.resolve_active_spec(request)
+        if target_id is None:
+            digest = persona.parse_world_digest(request.get("world_digest"))
+            target_id = digest.progress.job_id if (digest and digest.progress) else None
+        base_lines = project_material_lines(supply, {}) if supply.get("requirements") else ()
+        mat_lines = [safe_message(line, self.redactions)[:300]
+                     for line in persona.annotated_material_lines(base_lines, supply, inv)]
+        envelope = persona.build_supply_envelope(
+            reply, target_id=target_id, supply=supply, inventory=inv,
+            available_mod_blocks=avail_mods, material_lines=mat_lines,
+        )
+        if envelope is not None:
+            self.client.answer(
+                request["request_id"], reply,
+                material_lines=list(envelope.material_lines),
+                chat_actions=envelope.buttons,
+                envelope=envelope,
+            )
+        else:
+            self.client.answer(request["request_id"], reply)
         return reply
 
     def record_diagnostic(self, code):
@@ -590,7 +849,7 @@ class Runtime:
             visible = request.get("draft") or request.get("job")
             if visible is None:
                 raise DesignError("请先告诉我你想从哪一份建筑方案开始。")
-            prior = self.store.design(visible.get("plan_id") or visible["job_id"])
+            _, prior = self.resolve_active_spec(request)
             if prior is None:
                 raise DesignError("找不到本地设计参数，请重新发起设计。")
             if kind != prior.get("kind", "window_wall"):
@@ -679,10 +938,8 @@ class Runtime:
             raise ProjectError(str(error)) from error
 
     def local_edit(self, request, intent):
-        visible = request.get("draft") or request.get("job")
-        plan_id = (visible.get("plan_id") or visible.get("job_id")) if visible else None
-        prior = self.store.design(plan_id) if plan_id else None
-        if prior is None:
+        plan_id, prior = self.resolve_active_spec(request)
+        if prior is None or plan_id is None:
             raise DesignError("我需要一份已有的方案，才能找出要改的那一处。")
         plan = prior["plan"]
         if intent["base_version"] != plan["building_version"]:
@@ -701,7 +958,7 @@ class Runtime:
                                   goal=prior.get("goal", ""), player_update=self.clean(request.get("message", "")))
 
     def review(self, request_id, mode, plan=None, *, observation_reason="", player_id=None, proposal_message="",
-               report=None, ready=False):
+               report=None, ready=False, request=None):
         if report is None:
             with timed("bridge_review"):
                 report = self.client.stage(request_id, mode, plan)
@@ -721,13 +978,21 @@ class Runtime:
                    "terrain_effect_outside_scope": "会覆盖区域外的草方块"}
         conflicts = [str(tuple(row["world"])) + reasons.get(row.get("reason"), "")
                      for row in report["changes"] if row["category"] == "conflict"][:3]
-        supply = report.get("supply")
+        supply = report.get("supply") or (request.get("supply") if isinstance(request, dict) else None)
+        inv = persona.resolve_inventory_digest(request) if isinstance(request, dict) else persona.inventory_digest_from_supply(supply)
+        avail_mods = request.get("available_mod_blocks", ()) if isinstance(request, dict) else ()
         if supply:
             details = describe_supply(supply, approval=True)
+            inv_note = persona.format_inventory_annotation(supply, inv, avail_mods)
+            if inv_note:
+                details = details.rstrip("。") + "。" + inv_note
         project = version.get("source_project") or (plan or {}).get("source_project")
-        material_lines = project_material_lines(supply, materials) if (project or ready) and len(details) > 235 else ()
+        has_deferrable = bool(inv and inv.deferrable_shortages)
+        raw_lines = project_material_lines(supply, materials) if ((project or ready or has_deferrable) and (len(details) > 235 or has_deferrable)) else ()
+        material_lines = persona.annotated_material_lines(raw_lines, supply, inv) if raw_lines else ()
         if material_lines:
-            details = "明细见下方"
+            inv_summary = persona.format_inventory_annotation(supply, inv, avail_mods) if has_deferrable else ""
+            details = ("明细见下方。" + inv_summary).rstrip("。") if inv_summary else "明细见下方"
             if supply and not supply.get("warehouse_approved"):
                 details += "。把材料放进附近箱子，再告诉我「材料齐了」"
         reason = f"。冲突位置 {'、'.join(conflicts)}，请先处理" if conflicts else ""
@@ -740,18 +1005,28 @@ class Runtime:
             groups = "、".join(f"{labels[kind]} {count}" for kind, count in summary.items())
             reason += "。现场准备 " + (groups or "无需清理")
         observed = safe_message(observation_reason, self.redactions)[:160].rstrip("。.!！")
-        opening = safe_message(proposal_message, self.redactions)
+        site_note = persona.describe_site_grounding(request) if isinstance(request, dict) and not proposal_message else ""
+        opening = safe_message(proposal_message or site_note, self.redactions)
         prefix = f"{opening} " if opening else ""
         if observed:
             prefix += f"现场判断 {observed}。 "
         reply = safe_message(prefix + f"候选 V{version['building_version']}。保留 {counts['keep']}，"
                              f"补建 {counts['add']}，拆除 {counts['remove']}，替换 {counts['replace']}，"
                              f"保护对象 {counts['conflict']}。材料 {details.rstrip('。')}{reason}。", self.redactions)
-        if material_lines:
-            self.client.answer(request_id, reply, review=True,
-                               material_lines=[safe_message(line, self.redactions)[:300] for line in material_lines])
-        else:
-            self.client.answer(request_id, reply, review=True)
+        clean_lines = [safe_message(line, self.redactions)[:300] for line in material_lines]
+        envelope = persona.build_review_envelope(
+            reply,
+            plan_id=plan_id,
+            mode=mode,
+            material_lines=clean_lines,
+            supply=supply,
+            inventory=inv,
+            available_mod_blocks=avail_mods,
+        )
+        answer_kwargs = {"review": True, "chat_actions": envelope.buttons, "envelope": envelope}
+        if clean_lines:
+            answer_kwargs["material_lines"] = clean_lines
+        self.client.answer(request_id, reply, **answer_kwargs)
         if ready:
             self.client.preview_ready(plan_id, player_id)
         else:
@@ -834,18 +1109,14 @@ class Runtime:
                 message = (f"已载入《{title}》（共 {len(spec['plan']['actions'])} 个方块）。"
                            f"全息虚影就在施工区，预览工程位于 previews/{name}/。")
             return self.review(request_id, "new" if action in {"create_design", "load_project"} else "revise",
-                               spec["plan"], player_id=request["player_id"], proposal_message=message)
+                               spec["plan"], player_id=request["player_id"], proposal_message=message, request=request)
         elif action in PREVIEW_ACTIONS:
-            return self.review(request_id, "review", player_id=request["player_id"])
+            return self.review(request_id, "review", player_id=request["player_id"], request=request)
         if action in STATUS_ACTIONS and not intent.get("message"):
             job = request.get("job")
-            phases = {"running": "施工中", "paused": "已暂停", "completed": "已完工", "cancelled": "已取消", "failed": "需要检查"}
-            text = (f"V{job['building_version']} {phases.get(job['state'], '准备中')}，"
-                    f"已完成 {job['processed']}/{job['total']} 步。" if job else "我还没有在建的项目。")
-            if job and job.get("reason") and job["reason"] != "awaiting_materials":
-                text += " " + diagnose(job["reason"]).recovery
-            elif job and job.get("supply", {}).get("phase") == "processing":
-                text += " 我在准备下一批方块，手头有合成和烧炼的活。"
+            digest = persona.parse_world_digest(request.get("world_digest"))
+            diag_text = diagnose(job["reason"]).recovery if job and job.get("reason") and job["reason"] != "awaiting_materials" else ""
+            text = persona.compose_progress_reply(job, digest, diag_text)
         elif action == "list_projects":
             projects = self.projects.catalog() if self.projects is not None else ()
             entries = "、".join(f"{project.title}（{project.name}）" for project in projects[:8])
@@ -853,14 +1124,20 @@ class Runtime:
             text = (f"现成项目有 {entries}。{more}报个名字，我就能在施工区投影给你看。"
                     if projects else "项目库里还没有可用的建筑。你可以先告诉我想设计什么。")
         elif action == "get_capabilities":
-            text = "我能和你选址、设计建筑、盘点附近的材料，等你批准后动手施工。也可以边聊边改图。"
+            text = "我是你的随行建筑搭档：不用记繁琐子命令，直接 @Builder 跟我聊就行——我会自动看地形坡度选址、按附近箱子库存用料、出全息预览，施工中途也能随时局部改图或后置缺料软装。"
         elif action == "get_material_status":
-            text = describe_supply(request.get("supply", {}))
+            supply = request.get("supply", {})
+            inv = persona.resolve_inventory_digest(request)
+            avail_mods = request.get("available_mod_blocks", ())
+            annotation = persona.format_inventory_annotation(supply, inv, avail_mods)
+            text = " ".join(filter(None, (describe_supply(supply), annotation)))
         elif action == "get_world_context":
-            text = f"我建议从 {tuple(request['suggested_origin'])} 开始勘察。"
+            site_grounding = persona.describe_site_grounding(request)
+            prefix = f"{site_grounding}。" if site_grounding else ""
+            text = f"{prefix}我建议从 {tuple(request['suggested_origin'])} 开始勘察。"
         elif action == "pause_construction":
             self.client.pause(request_id)
-            text = "我先停下来，等你下一步安排。"
+            text = "我先在当前工序停稳，等你下一步安排。"
         elif action in ("request_resume", "request_cancel"):
             verb = action.removeprefix("request_")
             self.client.answer(request_id, "请点击按钮确认。", control=verb)
@@ -868,6 +1145,38 @@ class Runtime:
         else:
             text = ""
         reply = safe_message(" ".join(filter(None, (intent.get("message"), text))), self.redactions)
+        inv = persona.resolve_inventory_digest(request)
+        supply = request.get("supply")
+        if action == "get_material_status" or (
+            action in ("chat", "clarify")
+            and inv is not None
+            and bool(inv.deferrable_shortages)
+            and bool(re.search(r"(?is)书架|软装|家具|缺|材料|bookshelf|shortage|furnish", request.get("message", "") + " " + reply))
+        ):
+            avail_mods = request.get("available_mod_blocks", ())
+            if action in ("chat", "clarify"):
+                annotation = persona.format_inventory_annotation(supply, inv, avail_mods)
+                if annotation and "紧缺" not in reply:
+                    reply = safe_message(f"{reply} {annotation}", self.redactions)
+            target_id, _ = self.resolve_active_spec(request)
+            if target_id is None:
+                digest = persona.parse_world_digest(request.get("world_digest"))
+                target_id = digest.progress.job_id if (digest and digest.progress) else None
+            base_lines = project_material_lines(supply, {}) if isinstance(supply, dict) and supply.get("requirements") else ()
+            mat_lines = [safe_message(line, self.redactions)[:300]
+                         for line in persona.annotated_material_lines(base_lines, supply, inv)]
+            envelope = persona.build_supply_envelope(
+                reply, target_id=target_id, supply=supply, inventory=inv,
+                available_mod_blocks=avail_mods, material_lines=mat_lines,
+            )
+            if envelope is not None:
+                self.client.answer(
+                    request_id, reply,
+                    material_lines=list(envelope.material_lines),
+                    chat_actions=envelope.buttons,
+                    envelope=envelope,
+                )
+                return reply
         self.client.answer(request_id, reply)
         return reply
 

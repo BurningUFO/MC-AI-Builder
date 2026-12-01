@@ -11,14 +11,20 @@ from uuid import UUID
 from zipfile import BadZipFile
 
 from src.architect import survey
-from src.architect.design import DesignError, VoxelDesign
+from src.architect.design import DesignError, VoxelDesign, _match_state_wildcard
+from src.architect.geometry_expression import predicate
 from src.architect.grammar import GRAMMAR_PROMPT
 from src.architect.providers import InvalidOutput, ModelCancelled, ModelError, _bad_constant, _unique_pairs
+from src.architect.spatial_linter import SpatialLinter
 from src.architect.telemetry import timed
 from src.construction.client import BridgeError
-from src.construction.plan import VANILLA_BLOCKS, make_plan
+from src.construction.plan import PLAN_SCHEMA_V2, VANILLA_BLOCKS, infer_step_contracts, make_plan
 from src.core.building import BlockState, write_json
+from src.core.roof import COURSE_STYLES
 from src.renderers.revision_preview import resolve_render_mode
+
+MAX_SEAM_OVERRIDE_CELLS = 24
+_SIX_DIRS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 
 IMAGES = ("proposed.png", "proposed-rear.png", "proposed-interior.png")
 ARTIFACTS = ("revision-review.blend", "current.png", *IMAGES)
@@ -124,21 +130,56 @@ def schema(purpose, module_fields):
                   **{key: {"type": ["string", "null"]} for key in ("hinge", "open", "powered")}}
     coordinates = {"from": point, "to": point}
     block = {"block": {"type": "string"}}
+    drop_opt = {"drop_to_ground": {"type": ["boolean", "null"]}}
+    facing_opt = {"type": ["string", "null"], "enum": ["north", "east", "south", "west", None]}
+    hinge_opt = {"type": ["string", "null"], "enum": ["left", "right", None]}
     modules = {"anyOf": [
         obj({"mode": {"type": "string", "enum": ["fill", "shell"]}, **coordinates, **block,
-             "properties": nullable(obj(properties))}),
+             "properties": nullable(obj(properties)), **drop_opt}),
         obj({"mode": {"type": "string", "enum": ["erase"]}, **coordinates}),
         obj({"mode": {"type": "string", "enum": ["roof"]}, **coordinates, **block,
              **{key: module_fields[key] for key in ("style", "overhang", "ridge_axis")},
              "hollow": {"type": ["boolean", "null"]}}),
-        obj({"mode": {"type": "string", "enum": ["framing"]}, **coordinates, **block, "spacing": module_fields["spacing"]}),
+        obj({"mode": {"type": "string", "enum": ["roof_courses"]}, **coordinates, **block,
+             "style": {"type": ["string", "null"], "enum": [*COURSE_STYLES, None]},
+             "overhang": module_fields["overhang"], "ridge_axis": module_fields["ridge_axis"],
+             "pitch": {"type": ["integer", "null"]}, "facing": facing_opt,
+             "connect_steps": {"type": ["boolean", "null"]},
+             "backing_block": {"type": ["string", "null"]},
+             "height_expr": {"type": ["string", "null"]}}),
+        obj({"mode": {"type": "string", "enum": ["framing"]}, **coordinates, **block,
+             "spacing": module_fields["spacing"], **drop_opt}),
+        obj({"mode": {"type": "string", "enum": ["drop_to_ground"]}, **coordinates, **block,
+             "spacing": module_fields["spacing"], "hollow": {"type": ["boolean", "null"]},
+             "where": {"type": ["string", "null"]}, "properties": nullable(obj(properties))}),
+        obj({"mode": {"type": "string", "enum": ["door"]}, **coordinates, **block,
+             "facing": facing_opt, "hinge": hinge_opt}),
+        obj({"mode": {"type": "string", "enum": ["window_group"]}, **coordinates, **block,
+             "width": {"type": ["integer", "null"]}, "height": {"type": ["integer", "null"]},
+             "spacing": module_fields["spacing"], "vertical_spacing": {"type": ["integer", "null"]},
+             "margin": {"type": ["integer", "null"]},
+             "sill_block": {"type": ["string", "null"]}, "lintel_block": {"type": ["string", "null"]},
+             "properties": nullable(obj(properties))}),
+        obj({"mode": {"type": "string", "enum": ["replace_blocks"]},
+             "from": nullable(point), "to": nullable(point),
+             "match": {"type": ["string", "null"]}, "where": {"type": ["string", "null"]},
+             **block, "properties": nullable(obj(properties))}),
         obj({"mode": {"type": "string", "enum": ["curve"]}, **coordinates, "control_a": point,
              "control_b": point, **block, "properties": nullable(obj(properties))}),
         obj({"mode": {"type": "string", "enum": ["field"]}, **coordinates, "where": {"type": "string"},
-             **block, "properties": nullable(obj(properties))}),
+             **block, "properties": nullable(obj(properties)), **drop_opt}),
     ]}
+    seam_schema = {"anyOf": [{"type": "boolean"}, array({"type": "string"}), {"type": "null"}]}
     sections = obj({"id": {"type": "string"}, "role": {"enum": ["structure", "foundation"], "type": "string"},
-                    "modules": array(modules)})
+                    "seam_override": seam_schema, "modules": array(modules)})
+    replace_rule = obj({
+        "section": {"type": ["string", "null"]},
+        "box": nullable(box),
+        "match": {"type": ["string", "null"]},
+        "where": {"type": ["string", "null"]},
+        **block,
+        "properties": nullable(obj(properties)),
+    })
     observe = obj({"action": {"type": "string", "enum": ["observe_here", "look_at", "move_to_observation_point",
                                                         "inspect_build_site", "compare_viewpoints"]},
                    "offset": nullable(point)})
@@ -149,6 +190,8 @@ def schema(purpose, module_fields):
         "placement": nullable(obj({"origin": point, "rotation": {"type": "integer", "enum": [0, 90, 180, 270]},
                                    "footprint": box})),
         "sections": nullable(array(sections)),
+        "replace_blocks": nullable(array(replace_rule)),
+        "seam_override": seam_schema,
         "excavation": nullable(array(box)),
         "landings": nullable(array(point)),
         "observe": nullable(observe),
@@ -176,7 +219,7 @@ def decode(output, purpose):
             raise ValueError
         fields = {"design": {"name", "placement", "sections", "excavation", "landings"},
                   "preview": {"name", "placement", "sections", "excavation", "landings", "views"}, "observe": {"observe"},
-                  "edit": {"sections", "excavation", "landings"}}.get(action, set())
+                  "edit": {"sections", "replace_blocks", "seam_override", "excavation", "landings"}}.get(action, set())
         if purpose == "reflect" and action == "edit":
             fields.add("issue")
             finding = (data.get("issue") or {}).get("finding")
@@ -185,7 +228,13 @@ def decode(output, purpose):
         if any(value is not None and key not in fields for key, value in data.items() if key not in ("action", "reason")):
             raise ValueError
         for section in data.get("sections") or []:
+            if section.get("seam_override") is None:
+                section.pop("seam_override", None)
             section["modules"] = [compact_module(module) for module in section["modules"]]
+        if data.get("replace_blocks") is not None:
+            if type(data["replace_blocks"]) is not list:
+                raise ValueError
+            data["replace_blocks"] = [compact_module(rule) for rule in data["replace_blocks"]]
         return data
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise InvalidOutput("Invalid terrain design response") from None
@@ -224,7 +273,17 @@ def excavation_cells(boxes):
     return sorted(cells)
 
 
-def compile_sections(name, sections, materials):
+def compile_sections(
+    name,
+    sections,
+    materials,
+    *,
+    terrain=None,
+    origin=None,
+    mark=None,
+    rotation=0,
+    excavation=None,
+):
     if type(sections) is not list or not sections:
         raise DesignError("设计需要命名建筑部分。")
     ids, modules, labels, foundation = set(), [], [], set()
@@ -240,19 +299,143 @@ def compile_sections(name, sections, materials):
         labels.extend([identifier] * len(shapes))
     ownership = {}
     design = VoxelDesign.edit({"name": name, "modules": modules, "lighting": "none"}, module_limit=len(modules))
-    model = design.building(materials, ownership=ownership)
+    model = design.building(
+        materials,
+        ownership=ownership,
+        section_labels=labels,
+        terrain=terrain,
+        origin=origin,
+        mark=mark,
+        rotation=rotation,
+        excavation=excavation,
+    )
     owners = {pos: labels[index] for pos, index in ownership.items()}
     return model, owners, sorted(pos for pos in model.blocks if owners[pos] in foundation)
 
 
-def apply_patch(prior, patch, materials):
+def _parse_seam_spec(spec):
+    """Normalize a seam_override specification into (enabled, allowed_target_ids_or_None, cap)."""
+    if spec is None or spec is False:
+        return (False, None, 0)
+    if spec is True:
+        return (True, None, MAX_SEAM_OVERRIDE_CELLS)
+    if type(spec) is int:
+        if not 1 <= spec <= 32:
+            raise DesignError("seam_override 格数上限需在 1–32 之间。")
+        return (True, None, spec)
+    if isinstance(spec, (list, tuple, set, frozenset)):
+        targets = {str(item) for item in spec}
+        if not targets:
+            return (False, None, 0)
+        return (True, targets, MAX_SEAM_OVERRIDE_CELLS)
+    raise DesignError("seam_override 需为布尔值、允许覆盖的相邻部分列表或正整数上限。")
+
+
+def _expand_replace_blocks_into_updates(prior_sections, updates, replace_rules, old_model, old_owners):
+    """Translate lightweight replace_blocks rules into scoped section module appends without rewriting geometry."""
+    prior_by_id = {sec["id"]: sec for sec in prior_sections}
+    for rule in replace_rules:
+        if not isinstance(rule, dict):
+            raise DesignError("replace_blocks 规则必须是字典对象。")
+        target_block = rule.get("block") or rule.get("to_block") or rule.get("material")
+        if not isinstance(target_block, str):
+            raise DesignError("replace_blocks 需要指定目标 block。")
+        pattern = rule.get("match", rule.get("from_block"))
+        where_expr = rule.get("where")
+        try:
+            where_fn = predicate(where_expr) if where_expr is not None else None
+        except ValueError as err:
+            raise DesignError(str(err)) from err
+
+        box_raw = rule.get("box")
+        if box_raw is None and "from" in rule and "to" in rule:
+            box_raw = {"from": rule["from"], "to": rule["to"]}
+        low = high = None
+        if box_raw is not None:
+            low, high = bounds(box_raw)
+
+        sec_spec = rule.get("section")
+        if sec_spec is not None:
+            target_secs = [sec_spec] if isinstance(sec_spec, str) else list(sec_spec)
+            for sid in target_secs:
+                if sid not in prior_by_id and sid not in updates:
+                    raise DesignError(f"replace_blocks 指定的建筑部分 {sid} 不存在。")
+        else:
+            # Infer sections owning matching blocks inside the region
+            found_secs = []
+            seen_secs = set()
+            for pos, blk in old_model.blocks.items():
+                if low is not None and not all(lo <= v <= hi for v, lo, hi in zip(pos, low, high)):
+                    continue
+                if not _match_state_wildcard(blk.state, pattern):
+                    continue
+                if where_fn is not None and not where_fn(pos):
+                    continue
+                owner_id = old_owners.get(pos)
+                if owner_id and owner_id not in seen_secs:
+                    seen_secs.add(owner_id)
+                    found_secs.append(owner_id)
+            target_secs = found_secs
+            if not target_secs:
+                raise DesignError("replace_blocks 未匹配到任何现有建筑方块。")
+
+        for sid in target_secs:
+            base_sec = updates.get(sid) or prior_by_id[sid]
+            mod_entry = {"mode": "replace_blocks", "block": target_block}
+            if low is not None and high is not None:
+                mod_entry["from"] = list(low)
+                mod_entry["to"] = list(high)
+            if pattern is not None:
+                mod_entry["match"] = pattern
+            if where_expr is not None:
+                mod_entry["where"] = where_expr
+            if rule.get("properties"):
+                mod_entry["properties"] = dict(rule["properties"])
+            mod_entry["section"] = sid
+            updates[sid] = {
+                **base_sec,
+                "modules": [*base_sec["modules"], mod_entry],
+            }
+
+
+def apply_patch(
+    prior,
+    patch,
+    materials,
+    *,
+    seam_override=False,
+    terrain=None,
+    origin=None,
+    mark=None,
+    rotation=0,
+):
     changed = patch.get("sections")
-    if changed is None and patch.get("excavation") is None and patch.get("landings") is None:
+    replace_rules = patch.get("replace_blocks")
+    if (
+        changed is None
+        and not replace_rules
+        and patch.get("excavation") is None
+        and patch.get("landings") is None
+    ):
         raise DesignError("改图没有给出任何修改。")
     updates = {section["id"]: section for section in changed or ()}
     if len(updates) != len(changed or []):
         raise DesignError("一个建筑部分只能修改一次。")
-    old_model, old_owners, _ = compile_sections(prior["name"], prior["sections"], materials)
+
+    compile_kwargs = {
+        "terrain": terrain,
+        "origin": origin,
+        "mark": mark,
+        "rotation": rotation,
+    }
+    old_model, old_owners, _ = compile_sections(
+        prior["name"], prior["sections"], materials, excavation=prior.get("excavation"), **compile_kwargs
+    )
+    if replace_rules:
+        if not isinstance(replace_rules, (list, tuple)):
+            raise DesignError("replace_blocks 需要提供替换规则列表。")
+        _expand_replace_blocks_into_updates(prior["sections"], updates, replace_rules, old_model, old_owners)
+
     sections = []
     for section in prior["sections"]:
         update = updates.get(section["id"], section)
@@ -266,18 +449,63 @@ def apply_patch(prior, patch, materials):
     for field in ("excavation", "landings"):
         if patch.get(field) is not None:
             result[field] = patch[field]
-    new_model, _, _ = compile_sections(result["name"], sections, materials)
+
+    new_model, new_owners, _ = compile_sections(
+        result["name"], sections, materials, excavation=result.get("excavation"), **compile_kwargs
+    )
     altered = {pos for pos in old_model.blocks.keys() | new_model.blocks.keys()
                if old_model.blocks.get(pos) != new_model.blocks.get(pos)}
-    if any(pos in old_owners and old_owners[pos] not in updates for pos in altered):
-        raise DesignError("改动碰到了未选中的建筑部分，请缩小范围或保留交接处。")
+
+    cross_touched = [pos for pos in altered if pos in old_owners and old_owners[pos] not in updates]
+    if cross_touched:
+        global_spec = seam_override if seam_override is not False else patch.get("seam_override", False)
+        g_enabled, g_targets, g_cap = _parse_seam_spec(global_spec)
+        sec_overrides = {
+            sid: _parse_seam_spec(sec.get("seam_override", False))
+            for sid, sec in updates.items()
+        }
+        if not g_enabled and not any(info[0] for info in sec_overrides.values()):
+            raise DesignError("改动碰到了未选中的建筑部分，请缩小范围或保留交接处。")
+
+        # Precompute cells owned by each updated overriding section in new_model for adjacency check
+        eff_cap = g_cap if g_enabled else max((info[2] for info in sec_overrides.values() if info[0]), default=0)
+        if len(cross_touched) > eff_cap:
+            raise DesignError(
+                f"跨部分接缝覆盖格数过多（改动 {len(cross_touched)} 格，允许上限 {eff_cap} 格），请缩小交界范围。"
+            )
+        for pos in cross_touched:
+            old_sec = old_owners[pos]
+            new_sec = new_owners.get(pos)
+            if new_sec is None or new_sec not in updates:
+                raise DesignError("跨部分接缝覆盖只能由新增或选中的构件覆写交界格，不能直接擦除其他部分。")
+            s_enabled, s_targets, _ = sec_overrides.get(new_sec, (False, None, 0))
+            if not (g_enabled or s_enabled):
+                raise DesignError("改动碰到了未选中的建筑部分，请缩小范围或保留交接处。")
+            allowed_targets = s_targets if s_enabled and s_targets is not None else g_targets
+            if allowed_targets is not None and old_sec not in allowed_targets:
+                raise DesignError(f"部分 {new_sec} 的 seam_override 未授权覆盖 {old_sec}。")
+            # Boundary cell check: pos must lie on the exterior/seam boundary of old_sec in old_model
+            px, py, pz = pos
+            is_boundary = any(old_owners.get((px + dx, py + dy, pz + dz)) != old_sec for dx, dy, dz in _SIX_DIRS)
+            if not is_boundary:
+                raise DesignError(f"局部交界覆盖不能侵入未选中部分 {old_sec} 的内部核心格 {list(pos)}。")
+
     if not altered and result["excavation"] == prior["excavation"] and result["landings"] == prior["landings"]:
         raise DesignError("这次改图没有实际变化。")
     return result, len(altered)
 
 
-def build_candidate(data, materials, *, plan_id, building_id, version, origin, rotation):
-    model, _, foundation = compile_sections(data["name"], data["sections"], materials)
+def build_candidate(data, materials, *, plan_id, building_id, version, origin, rotation, terrain=None, mark=None):
+    model, _, foundation = compile_sections(
+        data["name"],
+        data["sections"],
+        materials,
+        terrain=terrain,
+        origin=origin,
+        mark=mark,
+        rotation=rotation,
+        excavation=data.get("excavation"),
+    )
     tables = {pos for pos, block in model.blocks.items() if block.state.block_id.startswith("handcrafted:")
               and block.state.block_id.endswith("_table")}
     if any((x + 1, y, z) in tables or (x, y, z + 1) in tables for x, y, z in tables):
@@ -285,7 +513,16 @@ def build_candidate(data, materials, *, plan_id, building_id, version, origin, r
     floor_min, floor_max = bounds(data["footprint"])
     if floor_min[1] != floor_max[1]:
         raise DesignError("建筑主体占地需要一块水平范围。")
-    plan = make_plan(model, building_id=building_id, version=version, origin=origin, rotation=rotation)
+    step_contracts = infer_step_contracts(model, foundation=foundation)
+    plan = make_plan(
+        model,
+        building_id=building_id,
+        version=version,
+        origin=origin,
+        rotation=rotation,
+        schema_version=PLAN_SCHEMA_V2,
+        step_contracts=step_contracts,
+    )
     plan["plan_id"] = plan_id
     plan["terrain"] = {"footprint": {"min": list(floor_min), "max": list(floor_max)},
                        "foundation": [list(pos) for pos in foundation],
@@ -489,9 +726,14 @@ def handle(runtime, request, message, prepared=None):
         prior = runtime.store.design(identity) if identity else None
         if not prior or "terrain_design" not in prior:
             raise DesignError("找不到当前候选的版本和建筑部分，请重新发起地形设计。")
-    mark = request["suggested_origin"]
     field = runtime.client.survey(request["request_id"], action="terrain_map")
     write_json(folder / "terrain-before.json", field)
+    mark = (
+        request.get("site_origin")
+        or field.get("site_origin")
+        or (field.get("site") or {}).get("origin")
+        or request["suggested_origin"]
+    )
     materials = request.get("available_mod_blocks", {})
     purpose = "edit" if prior else "design"
     goal = prior["goal"] if prior else message
@@ -562,9 +804,13 @@ def handle(runtime, request, message, prepared=None):
         data = None
         try:
             if prior:
-                data, changed = apply_patch(prior["terrain_design"], decision, materials)
                 before = prior["plan"]
                 origin, rotation, building_id = before["origin"], before["rotation"], before["building_id"]
+                data, changed = apply_patch(
+                    prior["terrain_design"], decision, materials,
+                    terrain=field if "surface_y" in field else None,
+                    origin=origin, mark=mark, rotation=rotation,
+                )
                 version = runtime.store.next_version(building_id, before["building_version"])
             else:
                 placement = decision["placement"]
@@ -575,7 +821,42 @@ def handle(runtime, request, message, prepared=None):
                 changed = None
             identity = {"origin": origin, "rotation": rotation, "version": version,
                         "building_id": building_id, "plan_id": plan_id}
-            model, plan = build_candidate(data, materials, **identity)
+            terrain_arg = field if "surface_y" in field else None
+            model, plan = build_candidate(data, materials, terrain=terrain_arg, mark=mark, **identity)
+            if terrain_arg is not None:
+                with timed("spatial_linter"):
+                    lint_report = SpatialLinter.lint(
+                        model,
+                        terrain=terrain_arg,
+                        origin=origin,
+                        mark=mark,
+                        rotation=rotation,
+                        landings=data.get("landings"),
+                        excavation=plan["terrain"]["excavation"],
+                        sections=data.get("sections"),
+                    )
+                if prior is None:
+                    if not lint_report.ok:
+                        raise DesignError(lint_report.format_feedback())
+                elif not lint_report.ok:
+                    prior_model, _ = build_candidate(
+                        prior["terrain_design"], materials, terrain=terrain_arg, mark=mark, **identity
+                    )
+                    prior_lint = SpatialLinter.lint(
+                        prior_model,
+                        terrain=terrain_arg,
+                        origin=origin,
+                        mark=mark,
+                        rotation=rotation,
+                        landings=prior["terrain_design"].get("landings"),
+                        excavation=prior["plan"]["terrain"]["excavation"],
+                        sections=prior["terrain_design"].get("sections"),
+                    )
+                    old_keys = {(d.code, d.position) for d in prior_lint.errors}
+                    new_errors = tuple(d for d in lint_report.errors if (d.code, d.position) not in old_keys)
+                    if new_errors:
+                        filtered = type(lint_report)(False, new_errors, lint_report.elapsed_ms)
+                        raise DesignError(filtered.format_feedback())
             report = runtime.client.stage(request["request_id"], "check", plan)
             if problem := conflicts(report):
                 context.update(validation=problem, trial=data, trial_relative_origin=[a - b for a, b in zip(origin, mark)])
@@ -622,8 +903,40 @@ def handle(runtime, request, message, prepared=None):
             result = {"proposed_patch": patch}
             attempts.append(result)
             try:
-                updated, edits = apply_patch(data, patch, materials)
-                revised_model, revised_plan = build_candidate(updated, materials, **identity)
+                terrain_arg = field if "surface_y" in field else None
+                updated, edits = apply_patch(
+                    data, patch, materials,
+                    terrain=terrain_arg, origin=origin, mark=mark, rotation=rotation,
+                )
+                revised_model, revised_plan = build_candidate(
+                    updated, materials, terrain=terrain_arg, mark=mark, **identity
+                )
+                if terrain_arg is not None:
+                    rev_lint = SpatialLinter.lint(
+                        revised_model,
+                        terrain=terrain_arg,
+                        origin=origin,
+                        mark=mark,
+                        rotation=rotation,
+                        landings=updated.get("landings"),
+                        excavation=revised_plan["terrain"]["excavation"],
+                        sections=updated.get("sections"),
+                    )
+                    if not rev_lint.ok:
+                        base_lint = SpatialLinter.lint(
+                            model,
+                            terrain=terrain_arg,
+                            origin=origin,
+                            mark=mark,
+                            rotation=rotation,
+                            landings=data.get("landings"),
+                            excavation=plan["terrain"]["excavation"],
+                            sections=data.get("sections"),
+                        )
+                        old_keys = {(d.code, d.position) for d in base_lint.errors}
+                        introduced = tuple(d for d in rev_lint.errors if (d.code, d.position) not in old_keys)
+                        if introduced:
+                            raise DesignError(type(rev_lint)(False, introduced, rev_lint.elapsed_ms).format_feedback())
                 revised_report = runtime.client.stage(request["request_id"], "check", revised_plan)
                 if problem := conflicts(revised_report):
                     raise DesignError("Forge 场地检查冲突 " + json.dumps(problem["examples"][:6], ensure_ascii=False))
@@ -682,10 +995,16 @@ def handle(runtime, request, message, prepared=None):
     manifest = {"plan_id": plan_id, "building_version": version, "model_sha256": plan["model_sha256"],
                 "plan_sha256": json_hash(plan), "terrain_sha256": report["terrain_sha256"],
                 "building_sha256": digest(folder / "building.json"), "summary": summary,
+                "render_mode": mode,
                 "files": {name: digest(folder / name) for name in (*files, "review.json", "reflection.json", "materials.json")}}
     write_json(folder / "preview-manifest.json", manifest)
     archive = runtime.projects.archive(model, plan_id, "voxel", design=data) if runtime.projects is not None else None
+    final_contracts = infer_step_contracts(
+        model,
+        foundation=[tuple(pos) for pos in plan["terrain"]["foundation"]],
+    )
     spec = runtime.store.reserve(plan_id, building_id, version - 1, model, origin, rotation, {"lighting": "none"},
                                  "terrain_edit" if prior else "terrain_design", kind="voxel", terrain=plan["terrain"],
-                                 terrain_design=data, project_name=archive, goal=goal, player_update=message if prior else "")
+                                 terrain_design=data, project_name=archive, goal=goal, player_update=message if prior else "",
+                                 schema_version=plan["schema_version"], step_contracts=final_contracts)
     return publish(runtime, request, spec, folder)

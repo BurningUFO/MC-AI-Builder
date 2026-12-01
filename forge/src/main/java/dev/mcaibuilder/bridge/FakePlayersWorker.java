@@ -5,6 +5,11 @@ import com.google.gson.JsonObject;
 import com.mojang.authlib.GameProfile;
 import dev.duzo.players.entities.FakePlayerEntity;
 import dev.duzo.players.entities.possession.PossessionReconciler;
+import dev.mcaibuilder.bridge.sim.SimBlockState;
+import dev.mcaibuilder.bridge.sim.SimPos;
+import dev.mcaibuilder.bridge.sim.SimSneakRule;
+import dev.mcaibuilder.bridge.sim.VoxelPathfinder;
+import dev.mcaibuilder.bridge.sim.VoxelWorldView;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -132,6 +137,9 @@ final class FakePlayersWorker implements ConstructionWorker {
     private BlockPos surveyStart;
     private long surveyDeadline;
     private boolean surveyPathStarted;
+    private List<BlockPos> voxelWaypoints = List.of();
+    private int voxelWaypointIndex;
+    private BlockPos priorityScaffoldTarget;
 
     FakePlayersWorker(ServerLevel level, BuildSite site, Set<Block> palette) {
         this.level = level;
@@ -285,7 +293,7 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private boolean surveyPath(Path path, BlockPos start) {
-        if (path.getNodeCount() > 13) {
+        if (path.getNodeCount() > VoxelPathfinder.MAX_STEPS) {
             return false;
         }
         BlockPos previous = start;
@@ -639,11 +647,16 @@ final class FakePlayersWorker implements ConstructionWorker {
             }
         }
         int dirt = count(Items.DIRT);
+        int chestDirt = surveyedTerrain && site.survival() && supplyCenter != null && workshop != null
+                ? Warehouse.stocked(Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter)))
+                        .getOrDefault(Items.DIRT, 0)
+                : 0;
         Set<BlockPos> suppliedBases = new HashSet<>();
         for (ScaffoldRoute route : routes) {
             int shortage = route.workY() - route.base().getY() - dirt;
-            if (!site.survival() || shortage <= 0 || scaffoldSoil(route.base(), BuildTerrain.standPoint(level, route.base()),
-                    shortage).size() >= shortage) {
+            if (!site.survival() || shortage <= 0 || chestDirt >= shortage
+                    || (!surveyedTerrain && scaffoldSoil(route.base(), BuildTerrain.standPoint(level, route.base()),
+                            shortage).size() >= shortage)) {
                 suppliedBases.add(route.base());
             }
         }
@@ -660,8 +673,7 @@ final class FakePlayersWorker implements ConstructionWorker {
                 deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
                 return true;
             }
-            Path path = npc.getNavigation().createPath(route.base(), 0);
-            if (path != null && path.canReach() && insideSite(path) && npc.getNavigation().moveTo(path, 1.15)) {
+            if (moveAlongNativeOrVoxelPath(route.base(), 1.15)) {
                 destination = route.base();
                 scaffoldRoute = route;
                 sayOccasionally("屋顶这里够不着，我搭几个垫脚块，上去就好。");
@@ -718,7 +730,7 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private boolean scaffoldCell(BlockPos pos) {
-        return site.canWorkAt(level, pos) && !designCells.contains(pos) && level.getBlockState(pos).isAir()
+        return site.canWorkAt(level, pos) && level.getBlockState(pos).isAir()
                 && (site.area().contains(pos.below()) || !level.getBlockState(pos.below()).is(Blocks.GRASS_BLOCK))
                 && new Clearance(level, site).mutationRisk(pos, TEMPORARY_BLOCK, true, Set.of()) == null;
     }
@@ -730,6 +742,9 @@ final class FakePlayersWorker implements ConstructionWorker {
         BlockPos feet = npc.blockPosition();
         BlockPos base = scaffoldRoute.base();
         if (feet.getX() != base.getX() || feet.getZ() != base.getZ() || feet.getY() < base.getY()) {
+            if (advanceSegmentedNavigation(1.15)) {
+                return null;
+            }
             Vec3 approach = BuildTerrain.standPoint(level, base);
             if (npc.position().distanceToSqr(approach) <= 1.5) {
                 npc.getMoveControl().setWantedPosition(approach.x, approach.y, approach.z, 0.85);
@@ -753,7 +768,9 @@ final class FakePlayersWorker implements ConstructionWorker {
                 if (supplySlot(Items.DIRT) < 0) {
                     return failure("scaffold_material");
                 }
-            } else if (gatherScaffoldDirt(feet)) {
+            } else if (!surveyedTerrain && gatherScaffoldDirt(feet)) {
+                return null;
+            } else if (fetchScaffoldDirtFromSupply(Math.max(rise, 32))) {
                 return null;
             } else {
                 return failure("scaffold_material");
@@ -855,12 +872,36 @@ final class FakePlayersWorker implements ConstructionWorker {
         return deferred(reason);
     }
 
+    boolean reclaimScaffoldFor(BlockPos targetPos) {
+        priorityScaffoldTarget = targetPos;
+        try {
+            if (!stillScaffold(targetPos)) {
+                priorityScaffoldTarget = null;
+                return true;
+            }
+            cleanScaffolds(false);
+            return !stillScaffold(targetPos);
+        } finally {
+            if (!stillScaffold(targetPos)) {
+                priorityScaffoldTarget = null;
+            }
+        }
+    }
+
+    private boolean priorityScaffoldColumn(BlockPos pos) {
+        return priorityScaffoldTarget != null
+                && pos.getX() == priorityScaffoldTarget.getX()
+                && pos.getZ() == priorityScaffoldTarget.getZ()
+                && pos.getY() >= priorityScaffoldTarget.getY();
+    }
+
     @Override
     public ScaffoldCleanup scaffoldCleanup() {
         BlockPos underfoot = npc == null ? null : npc.blockPosition().below();
         List<BlockPos> tips = scaffolds.keySet().stream().filter(this::stillScaffold)
                 .filter(pos -> !stillScaffold(pos.above()))
-                .sorted(Comparator.comparing((BlockPos pos) -> !pos.equals(scaffoldCleanupAccess))
+                .sorted(Comparator.comparing((BlockPos pos) -> !priorityScaffoldColumn(pos))
+                        .thenComparing((BlockPos pos) -> !pos.equals(scaffoldCleanupAccess))
                         .thenComparing(this::cleanupAccessColumn)
                         .thenComparing(pos -> !pos.equals(underfoot))
                         .thenComparingInt(pos -> -pos.getY())).toList();
@@ -994,13 +1035,49 @@ final class FakePlayersWorker implements ConstructionWorker {
                 && cleanupAccessBase.getZ() == pos.getZ() && pos.getY() >= cleanupAccessBase.getY();
     }
 
+    private boolean fetchScaffoldDirtFromSupply(int amount) {
+        if (supplyCenter == null || workshop == null || workshop.owner == null) {
+            return false;
+        }
+        List<Warehouse.Stock> stocks = Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter));
+        List<Warehouse.Stock> dirtStocks = rankedStock(stocks, Set.of(Items.DIRT));
+        if (dirtStocks.isEmpty()) {
+            return false;
+        }
+        ScaffoldRoute savedRoute = scaffoldRoute;
+        long savedDeadline = deadline;
+        try {
+            JsonObject transfer = fetchStock(dirtStocks, Map.of(Items.DIRT, Math.max(amount, 32)));
+            if (transfer != null) {
+                JsonObject moved = transfer.getAsJsonObject("items");
+                if (moved != null && moved.has("minecraft:dirt")) {
+                    scaffoldDirtCollected += moved.get("minecraft:dirt").getAsInt();
+                }
+            }
+            return true;
+        } catch (Wire.Problem ignored) {
+            return false;
+        } finally {
+            if (savedRoute != null && scaffoldRoute == null) {
+                scaffoldRoute = savedRoute;
+                deadline = savedDeadline;
+            }
+        }
+    }
+
     @Override
     public boolean gatherScaffoldMaterial(int amount) {
-        if (surveyedTerrain) return true;
         if (count(Items.DIRT) >= amount) {
             dirtTarget = null;
             unreachableSoil.clear();
             haltAction();
+            return true;
+        }
+        if (surveyedTerrain) {
+            // Digging site soil is forbidden on surveyed terrain, so fetch scaffold dirt from approved supply chests!
+            if (fetchScaffoldDirtFromSupply(amount)) {
+                return count(Items.DIRT) >= amount;
+            }
             return true;
         }
         if (!scaffolds.isEmpty() && !cleanScaffolds()) {
@@ -1682,8 +1759,13 @@ final class FakePlayersWorker implements ConstructionWorker {
         if (now >= deadline) {
             return "navigation_timeout";
         }
-        if (destination != null && !npc.getNavigation().isDone()) {
-            return null;
+        if (destination != null) {
+            if (advanceSegmentedNavigation(1.15)) {
+                return null;
+            }
+            if (!npc.getNavigation().isDone()) {
+                return null;
+            }
         }
         // Vanilla ground navigation cannot create a path until the worker finishes a step or fall.
         if (!npc.onGround()) {
@@ -1710,14 +1792,12 @@ final class FakePlayersWorker implements ConstructionWorker {
                 performance.span(BuildPerformance.Span.STANCE_SEARCH, stanceStarted);
             }
             long pathStarted = BuildPerformance.clock();
-            Path path = npc.getNavigation().createPath(candidate, 0);
+            boolean startedPath = moveAlongNativeOrVoxelPath(candidate, 1.15);
             performance.span(BuildPerformance.Span.PATH_SEARCH, pathStarted);
-            if (path != null && path.canReach()) {
+            if (startedPath) {
                 reaches++;
-                if (insideSite(path) && npc.getNavigation().moveTo(path, 1.15)) {
-                    destination = candidate;
-                    return null;
-                }
+                destination = candidate;
+                return null;
             }
         }
         if (site.worldCopy()) {
@@ -1843,7 +1923,176 @@ final class FakePlayersWorker implements ConstructionWorker {
         if (npc == null || !site.area().contains(feet) || !canStand(feet)) return false;
         if (npc.blockPosition().equals(feet)) return true;
         Path path = npc.getNavigation().createPath(feet, 0);
-        return path != null && path.canReach() && insideSite(path);
+        if (path != null && path.canReach() && insideSite(path)) {
+            return true;
+        }
+        return VoxelPathfinder.findPath(
+                voxelView(), toSimPos(npc.blockPosition()), toSimPos(feet), VoxelPathfinder.MAX_STEPS
+        ).reachable();
+    }
+
+    private static SimPos toSimPos(BlockPos p) {
+        return new SimPos(p.getX(), p.getY(), p.getZ());
+    }
+
+    private static BlockPos toBlockPos(SimPos p) {
+        return new BlockPos(p.x(), p.y(), p.z());
+    }
+
+    private boolean moveAlongNativeOrVoxelPath(BlockPos goal, double speed) {
+        Path direct = npc.getNavigation().createPath(goal, 0);
+        if (direct != null && direct.canReach() && insideSite(direct) && npc.getNavigation().moveTo(direct, speed)) {
+            voxelWaypoints = List.of();
+            voxelWaypointIndex = 0;
+            return true;
+        }
+        VoxelPathfinder.PathResult voxelPath = VoxelPathfinder.findPath(
+                voxelView(), toSimPos(npc.blockPosition()), toSimPos(goal), VoxelPathfinder.MAX_STEPS
+        );
+        if (!voxelPath.reachable() || voxelPath.waypoints().size() < 2) {
+            return false;
+        }
+        List<BlockPos> converted = new ArrayList<>(voxelPath.waypoints().size());
+        for (SimPos sp : voxelPath.waypoints()) {
+            converted.add(toBlockPos(sp));
+        }
+        voxelWaypoints = List.copyOf(converted);
+        voxelWaypointIndex = 1;
+        return dispatchNextVoxelSegment(speed);
+    }
+
+    private boolean advanceSegmentedNavigation(double speed) {
+        if (voxelWaypoints.isEmpty()) {
+            return false;
+        }
+        BlockPos finalGoal = voxelWaypoints.get(voxelWaypoints.size() - 1);
+        if (npc.blockPosition().equals(finalGoal)) {
+            voxelWaypoints = List.of();
+            voxelWaypointIndex = 0;
+            return false;
+        }
+        if (!npc.getNavigation().isDone()) {
+            return true;
+        }
+        while (voxelWaypointIndex < voxelWaypoints.size() - 1
+                && npc.blockPosition().distManhattan(voxelWaypoints.get(voxelWaypointIndex)) <= 1) {
+            voxelWaypointIndex++;
+        }
+        return dispatchNextVoxelSegment(speed);
+    }
+
+    private boolean dispatchNextVoxelSegment(double speed) {
+        if (voxelWaypoints.isEmpty() || voxelWaypointIndex >= voxelWaypoints.size()) {
+            voxelWaypoints = List.of();
+            voxelWaypointIndex = 0;
+            return false;
+        }
+        int lookAhead = Math.min(voxelWaypoints.size() - 1, voxelWaypointIndex + 10);
+        for (int idx = lookAhead; idx >= voxelWaypointIndex; idx--) {
+            BlockPos subGoal = voxelWaypoints.get(idx);
+            Path segment = npc.getNavigation().createPath(subGoal, 0);
+            if (segment != null && segment.canReach() && insideSite(segment) && npc.getNavigation().moveTo(segment, speed)) {
+                voxelWaypointIndex = idx;
+                return true;
+            }
+        }
+        BlockPos immediate = voxelWaypoints.get(voxelWaypointIndex);
+        Vec3 pt = BuildTerrain.standPoint(level, immediate);
+        npc.getMoveControl().setWantedPosition(pt.x, pt.y, pt.z, speed);
+        voxelWaypointIndex++;
+        return true;
+    }
+
+    private VoxelWorldView voxelView() {
+        return new VoxelWorldView() {
+            @Override
+            public boolean inBounds(SimPos pos) {
+                BlockPos bp = toBlockPos(pos);
+                return level.isInWorldBounds(bp) && level.hasChunkAt(bp);
+            }
+
+            @Override
+            public boolean canTravelAt(SimPos pos) {
+                BlockPos bp = toBlockPos(pos);
+                return FakePlayersWorker.this.canTravelAt(bp) && level.isInWorldBounds(bp) && level.hasChunkAt(bp);
+            }
+
+            @Override
+            public boolean canBuildAt(SimPos pos) {
+                return site.canWorkAt(level, toBlockPos(pos));
+            }
+
+            @Override
+            public SimBlockState getBlock(SimPos pos) {
+                BlockPos bp = toBlockPos(pos);
+                if (!level.isInWorldBounds(bp) || !level.hasChunkAt(bp)) {
+                    return SimBlockState.AIR;
+                }
+                return toSimBlockState(level.getBlockState(bp));
+            }
+
+            @Override
+            public boolean isProtectedFacility(SimPos pos) {
+                BlockPos bp = toBlockPos(pos);
+                return site.worksite().protectedAt(bp)
+                        || (level.isInWorldBounds(bp) && level.hasChunkAt(bp)
+                        && (Clearance.managed(level.getBlockState(bp)) || level.getBlockEntity(bp) != null));
+            }
+
+            @Override
+            public boolean canStand(SimPos feet) {
+                BlockPos bp = toBlockPos(feet);
+                return canTravelAt(feet) && canTravelAt(feet.above()) && BuildTerrain.canStand(level, bp);
+            }
+
+            @Override
+            public double standY(SimPos feet) {
+                return BuildTerrain.standPoint(level, toBlockPos(feet)).y;
+            }
+        };
+    }
+
+    static SimBlockState toSimBlockState(BlockState state) {
+        if (state == null || state.isAir()) {
+            return SimBlockState.AIR;
+        }
+        var key = ForgeRegistries.BLOCKS.getKey(state.getBlock());
+        String id = key != null ? key.toString() : "minecraft:stone";
+        Map<String, String> props = new LinkedHashMap<>();
+        if (state.hasProperty(BlockStateProperties.HALF)) {
+            props.put("half", state.getValue(BlockStateProperties.HALF).getSerializedName());
+        } else if (state.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+            props.put("half", state.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF).getSerializedName());
+        }
+        if (state.hasProperty(BlockStateProperties.SLAB_TYPE)) {
+            props.put("type", state.getValue(BlockStateProperties.SLAB_TYPE).getSerializedName());
+        }
+        if (state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+            props.put("facing", state.getValue(BlockStateProperties.HORIZONTAL_FACING).getSerializedName());
+        }
+        if (state.hasProperty(BlockStateProperties.OPEN)) {
+            props.put("open", Boolean.toString(state.getValue(BlockStateProperties.OPEN)));
+        }
+        if (state.hasProperty(BlockStateProperties.POWERED)) {
+            props.put("powered", Boolean.toString(state.getValue(BlockStateProperties.POWERED)));
+        }
+        if (state.hasProperty(BlockStateProperties.HANGING)) {
+            props.put("hanging", Boolean.toString(state.getValue(BlockStateProperties.HANGING)));
+        }
+        return SimBlockState.of(id, props);
+    }
+
+    static boolean shouldSneakAgainst(BlockState clickedState, boolean replica) {
+        if (replica) {
+            return true;
+        }
+        if (clickedState == null || clickedState.isAir()) {
+            return false;
+        }
+        if (clickedState.hasBlockEntity()) {
+            return true;
+        }
+        return SimSneakRule.shouldSneak(toSimBlockState(clickedState), false);
     }
 
     private List<BlockPos> stances(BlockPos target, Vec3 current) {
@@ -2071,8 +2320,9 @@ final class FakePlayersWorker implements ConstructionWorker {
         if (before < target.units()) {
             return failure("out_of_material");
         }
+        boolean secondaryUse = shouldSneakAgainst(level.getBlockState(clicked), target.replica());
         actor.setItemInHand(InteractionHand.MAIN_HAND, stack);
-        actor.setShiftKeyDown(target.replica());
+        actor.setShiftKeyDown(secondaryUse);
         PlacementEvidence attempt = PlacementEvidence.begin(actor, target);
         InteractionResult result;
         long placementStarted = BuildPerformance.clock();
@@ -2103,6 +2353,7 @@ final class FakePlayersWorker implements ConstructionWorker {
             evidence.add("native_variant", Wire.state(nativeState));
         }
         evidence.addProperty("method", "ServerPlayerGameMode.useItemOn");
+        evidence.addProperty("secondary_use", secondaryUse);
         evidence.addProperty("right_click_events", attempt.rightClicks);
         evidence.addProperty("place_events", attempt.placeEvents);
         evidence.addProperty("interaction", result.name());
@@ -2200,6 +2451,8 @@ final class FakePlayersWorker implements ConstructionWorker {
             npc.getMoveControl().strafe(0, 0);
         }
         destination = null;
+        voxelWaypoints = List.of();
+        voxelWaypointIndex = 0;
     }
 
     private void stopMining() {
@@ -2232,6 +2485,7 @@ final class FakePlayersWorker implements ConstructionWorker {
         actionTarget = null;
         scaffoldCleanupAccess = null;
         cleanupAccessBase = null;
+        priorityScaffoldTarget = null;
         recoveringScaffold = false;
         if (npc != null) {
             npc.setDisplayItem(ItemStack.EMPTY);

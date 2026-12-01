@@ -69,17 +69,23 @@ final class ConstructionPlanning {
         }
         int first = Math.min(job.steps.size(), job.cursor + (paused || brain ? 0 : IN_FLIGHT_BUFFER));
         int end = first;
-        Map<BlockPos, List<WorkStep>> cells = new LinkedHashMap<>();
+        Map<String, List<WorkStep>> cells = new LinkedHashMap<>();
         int lookahead = paused && job.plan.terrain() != null ? TERRAIN_GROUP_LIMIT : LOOKAHEAD;
         while (!cleanupOnly && end < job.steps.size() && end - first < lookahead) {
+            WorkStep headStep = job.steps.get(first);
             WorkStep step = job.steps.get(end);
-            if (!movable(step) || step.pos().getY() != job.steps.get(first).pos().getY()) {
+            boolean clustered = !headStep.stepContract().isDefault() || !step.stepContract().isDefault();
+            if (!movable(step) || (clustered
+                    ? step.stepContract().phase() != headStep.stepContract().phase()
+                    : step.pos().getY() != headStep.pos().getY())) {
                 break;
             }
             if ((brain || !paused || end != job.cursor) && ready.test(step)) {
                 BlockPos local = step.target().local();
-                BlockPos tile = new BlockPos(Math.floorDiv(local.getX(), 4), local.getY(), Math.floorDiv(local.getZ(), 4));
-                cells.computeIfAbsent(tile, ignored -> new ArrayList<>()).add(step);
+                String tileKey = step.stepContract().clusterId() != null
+                        ? step.stepContract().clusterId()
+                        : Math.floorDiv(local.getX(), 5) + ":" + Math.floorDiv(local.getY(), 4) + ":" + Math.floorDiv(local.getZ(), 5);
+                cells.computeIfAbsent(tileKey, ignored -> new ArrayList<>()).add(step);
             }
             end++;
         }
@@ -87,12 +93,14 @@ final class ConstructionPlanning {
         if (brain && !cleanupOnly && first < job.steps.size()) {
             WorkStep head = job.steps.get(first);
             boolean terrain = job.plan.terrain() != null;
+            boolean clustered = !head.stepContract().isDefault();
             int groupLimit = terrain ? TERRAIN_GROUP_LIMIT : LOOKAHEAD;
             int boundary = first + 1;
             while (boundary < job.steps.size() && boundary - first < groupLimit) {
                 WorkStep step = job.steps.get(boundary);
                 if (step.clearance() != head.clearance() || step.remove() != head.remove()
-                        || (!terrain && (step.pos().getY() != head.pos().getY()
+                        || (clustered && step.stepContract().phase() != head.stepContract().phase())
+                        || (!terrain && !clustered && (step.pos().getY() != head.pos().getY()
                         || step.target().light() != head.target().light()))) {
                     break;
                 }

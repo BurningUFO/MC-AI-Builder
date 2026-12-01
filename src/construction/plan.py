@@ -1,5 +1,6 @@
 """Versioned plan envelope for the existing sparse Minecraft building model."""
 
+from collections.abc import Sequence
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -7,7 +8,7 @@ import re
 from typing import Any, Mapping
 from uuid import uuid4
 
-from src.core.building import Building, Position, write_json
+from src.core.building import BlockState, Building, Position, write_json
 from src.core.contracts import BuildPhase, DEFAULT_STEP_CONTRACT, StepContract
 
 
@@ -28,6 +29,124 @@ VANILLA_BLOCKS = frozenset(f"minecraft:{name}" for name in (
     *(f"{wood}_{piece}" for wood in WOOD_FAMILIES for piece in ("stairs", "slab", "log", "door")),
     "glass", "light_blue_stained_glass", "blue_stained_glass", "oak_stairs", "stone_brick_stairs", "oak_slab", "stone_brick_slab",
 ))
+
+
+_CARDINAL_STEPS = {
+    "north": (0, -1),
+    "south": (0, 1),
+    "west": (-1, 0),
+    "east": (1, 0),
+}
+_LIGHT_PATHS = frozenset({"torch", "wall_torch", "soul_torch", "soul_wall_torch", "lantern", "soul_lantern"})
+_FURNISHING_SUFFIXES = (
+    "_table", "_chair", "_bench", "_couch", "_sofa", "_stool", "_desk",
+    "_cabinet", "_drawer", "_counter", "_bed", "_carpet", "_banner",
+)
+_FURNISHING_EXACT = frozenset({
+    "flower_pot", "crafting_table", "furnace", "barrel", "chest", "lectern", "enchanting_table",
+})
+_DEFERRABLE_SUFFIXES = (
+    "_table", "_chair", "_bench", "_couch", "_sofa", "_stool", "_bed",
+    "_desk", "_cabinet", "_drawer", "_carpet", "_banner",
+    "_stained_glass", "_pane", "_trapdoor", "_door", "_stairs",
+)
+
+
+def _block_path(block_id: str) -> str:
+    return block_id.split(":", 1)[-1]
+
+
+def _is_non_roof_bottom_stair(state: BlockState) -> bool:
+    path = _block_path(state.block_id)
+    if not path.endswith("_stairs") or "shingles" in path:
+        return False
+    return dict(state.properties).get("half") != "top"
+
+
+def _is_deferrable_furnishing_state(state: BlockState) -> bool:
+    path = _block_path(state.block_id)
+    return (
+        "bookshelf" in path
+        or path in _LIGHT_PATHS
+        or path in ("flower_pot", "glass")
+        or path.startswith("potted_")
+        or path.endswith(_DEFERRABLE_SUFFIXES)
+    )
+
+
+def infer_step_contracts(
+    building: Building,
+    *,
+    foundation: Sequence[Position] = (),
+) -> dict[Position, StepContract]:
+    """Infer Plan Contract v2 phase and defer_on_shortage annotations aligned with Java PhaseClusterScheduler."""
+    if not building.blocks:
+        return {}
+    foundation_set = {(p[0], p[1], p[2]) for p in foundation}
+    by_local = {pos: blk.state for pos, blk in building.blocks.items()}
+    min_local_y = min(pos[1] for pos in by_local)
+
+    circulation_stairs: set[Position] = set()
+    for (x, y, z), state in by_local.items():
+        if not _is_non_roof_bottom_stair(state):
+            continue
+        if y <= 1:
+            circulation_stairs.add((x, y, z))
+            continue
+        facing = dict(state.properties).get("facing", "")
+        step_xz = _CARDINAL_STEPS.get(facing)
+        if step_xz is not None:
+            dx, dz = step_xz
+            up_state = by_local.get((x + dx, y + 1, z + dz))
+            down_state = by_local.get((x - dx, y - 1, z - dz))
+            if (up_state is not None and _is_non_roof_bottom_stair(up_state)) or (
+                down_state is not None and _is_non_roof_bottom_stair(down_state)
+            ):
+                circulation_stairs.add((x, y, z))
+
+    def is_furnishing(pos: Position, state: BlockState) -> bool:
+        path = _block_path(state.block_id)
+        if path in _LIGHT_PATHS or path.endswith(("_door", "_trapdoor", "_fence_gate")):
+            return True
+        if path in ("glass", "iron_bars") or path.endswith(("_stained_glass", "_pane")):
+            return True
+        if (
+            "bookshelf" in path
+            or path in _FURNISHING_EXACT
+            or path.startswith("potted_")
+            or path.endswith(_FURNISHING_SUFFIXES)
+        ):
+            return True
+        if _is_non_roof_bottom_stair(state) and pos not in circulation_stairs and pos[1] > 1:
+            if (pos[0], pos[1] + 1, pos[2]) not in by_local:
+                return True
+        return False
+
+    max_wall_top_y = -(10**9)
+    for pos, state in by_local.items():
+        if "shingles" not in _block_path(state.block_id) and not is_furnishing(pos, state):
+            if pos[1] > max_wall_top_y:
+                max_wall_top_y = pos[1]
+
+    contracts: dict[Position, StepContract] = {}
+    for pos, state in by_local.items():
+        path = _block_path(state.block_id)
+        y = pos[1]
+        if is_furnishing(pos, state) and pos not in circulation_stairs:
+            contracts[pos] = StepContract(
+                BuildPhase.FURNISHING,
+                None,
+                _is_deferrable_furnishing_state(state),
+            )
+        elif (
+            "shingles" in path
+            or (path in ("bricks", "brick_slab", "brick_stairs") and y >= min_local_y + 8)
+            or (max_wall_top_y > min_local_y + 2 and y > max_wall_top_y)
+        ):
+            contracts[pos] = StepContract(BuildPhase.ROOF, None, False)
+        elif pos in foundation_set or y <= 0 or (pos in circulation_stairs and y <= 5):
+            contracts[pos] = StepContract(BuildPhase.FOUNDATION_STAIRS, None, False)
+    return contracts
 
 
 def canonical_model_sha256(actions: list[dict[str, Any]]) -> str:
@@ -100,11 +219,7 @@ def make_plan(
             action["block_entity"] = block.block_entity
         if effective_schema >= PLAN_SCHEMA_V2:
             contract = normalized_contracts.get((x, y, z), DEFAULT_STEP_CONTRACT)
-            action["phase"] = contract.phase.value
-            if contract.cluster_id is not None:
-                action["cluster_id"] = contract.cluster_id
-            if contract.defer_on_shortage:
-                action["defer_on_shortage"] = True
+            action.update(contract.to_dict(omit_defaults=True))
         actions.append(action)
 
     return {
