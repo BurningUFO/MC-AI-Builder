@@ -91,12 +91,17 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
     }
 
     private static Integer surface(ServerLevel level, int x, int z, int low, int high) {
+        return surface(level, x, z, low, high, Set.of());
+    }
+
+    private static Integer surface(ServerLevel level, int x, int z, int low, int high,
+                                   Set<BlockPos> temporaryScaffolds) {
         if (!level.hasChunkAt(new BlockPos(x, low, z))) {
             return null;
         }
         for (int y = high; y >= low; y--) {
             BlockPos pos = new BlockPos(x, y, z);
-            if (ground(level, pos, level.getBlockState(pos))) {
+            if (!temporaryScaffolds.contains(pos) && ground(level, pos, level.getBlockState(pos))) {
                 return y;
             }
         }
@@ -200,6 +205,12 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
     }
 
     JsonObject facts(ServerLevel level, BuildSite site, BuildPlan plan, Set<BlockPos> cleared) {
+        return facts(level, site, plan, cleared, Set.of());
+    }
+
+    JsonObject facts(ServerLevel level, BuildSite site, BuildPlan plan, Set<BlockPos> cleared,
+                     Set<BlockPos> temporaryScaffolds) {
+        BlockState air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
         BuildSite.Box box = surveyBox(site);
         JsonArray heights = new JsonArray();
         int low = Integer.MAX_VALUE;
@@ -208,7 +219,7 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
         for (int z = footprint.min().getZ(); z <= footprint.max().getZ(); z++) {
             JsonArray row = new JsonArray();
             for (int x = footprint.min().getX(); x <= footprint.max().getX(); x++) {
-                Integer y = surface(level, x, z, box.min().getY(), box.max().getY());
+                Integer y = surface(level, x, z, box.min().getY(), box.max().getY(), temporaryScaffolds);
                 if (y == null) {
                     row.add(JsonNull.INSTANCE);
                     unknown++;
@@ -234,7 +245,7 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
         JsonArray contacts = new JsonArray();
         foundation.stream().sorted(BuildPlan.BUILD_ORDER).forEach(pos -> {
             BlockPos below = pos.below();
-            BlockState state = level.getBlockState(below);
+            BlockState state = temporaryScaffolds.contains(below) ? air : level.getBlockState(below);
             if (plan.at(below) == null && !cleared.contains(below) && ground(level, below, state)) {
                 JsonObject row = new JsonObject();
                 row.add("foundation", Wire.position(plan.localPosition(pos)));
@@ -247,11 +258,12 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
         for (BlockPos feet : landings) {
             JsonObject row = new JsonObject();
             row.add("local", Wire.position(plan.localPosition(feet)));
-            Integer y = surface(level, feet.getX(), feet.getZ(), box.min().getY(), box.max().getY());
+            Integer y = surface(level, feet.getX(), feet.getZ(), box.min().getY(), box.max().getY(), temporaryScaffolds);
             if (y != null) row.addProperty("feet_above_original_surface", feet.getY() - y - 1);
-            row.addProperty("initially_standable", BuildTerrain.canStand(level, feet));
-            row.addProperty("planned_standable", plannedStandable(level, plan, cleared, feet));
-            row.add("planned_support", Wire.state(plannedState(level, plan, cleared, feet.below())));
+            row.addProperty("initially_standable", BuildTerrain.canStand(level, feet,
+                    pos -> temporaryScaffolds.contains(pos) ? air : level.getBlockState(pos)));
+            row.addProperty("planned_standable", plannedStandable(level, plan, cleared, temporaryScaffolds, feet));
+            row.add("planned_support", Wire.state(plannedState(level, plan, cleared, temporaryScaffolds, feet.below())));
             access.add(row);
         }
         result.add("landings", access);
@@ -259,12 +271,20 @@ record TerrainDesign(BuildSite.Box footprint, Set<BlockPos> foundation, Set<Bloc
     }
 
     static boolean plannedStandable(ServerLevel level, BuildPlan plan, Set<BlockPos> cleared, BlockPos feet) {
-        return BuildTerrain.canStand(level, feet, pos -> plannedState(level, plan, cleared, pos));
+        return plannedStandable(level, plan, cleared, Set.of(), feet);
     }
 
-    private static BlockState plannedState(ServerLevel level, BuildPlan plan, Set<BlockPos> cleared, BlockPos pos) {
+    static boolean plannedStandable(ServerLevel level, BuildPlan plan, Set<BlockPos> cleared,
+                                    Set<BlockPos> temporaryScaffolds, BlockPos feet) {
+        return BuildTerrain.canStand(level, feet, pos -> plannedState(level, plan, cleared, temporaryScaffolds, pos));
+    }
+
+    private static BlockState plannedState(ServerLevel level, BuildPlan plan, Set<BlockPos> cleared,
+                                           Set<BlockPos> temporaryScaffolds, BlockPos pos) {
         var target = plan.at(pos);
         if (target != null) return target.state();
-        return cleared.contains(pos) ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState() : level.getBlockState(pos);
+        return cleared.contains(pos) || temporaryScaffolds.contains(pos)
+                ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
+                : level.getBlockState(pos);
     }
 }

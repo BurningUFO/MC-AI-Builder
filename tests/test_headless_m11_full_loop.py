@@ -123,6 +123,9 @@ class LiveJavaSimDaemon:
         cmd = [
             str(java),
             "-ea",
+            "-Dfile.encoding=UTF-8",
+            "-Dsun.stdout.encoding=UTF-8",
+            "-Dsun.stderr.encoding=UTF-8",
             f"-Duser.home={home_dir}",
             f"-Djava.io.tmpdir={tmp_dir}",
             "-cp",
@@ -189,11 +192,14 @@ class HeadlessM11Provider:
 
     def decide(self, context: dict) -> dict:
         self.decide_calls.append(deepcopy(context))
+        msg = context.get("message", "")
         if context.get("event") == "construction":
             return {
                 "action": "chat",
                 "message": "主体与蓝瓦坡顶均已封顶，仅剩书房 62 格云杉书架待补料后自动收尾。",
             }
+        if any(tok in msg for tok in ("建到哪", "进度", "多少步")):
+            return {"action": "get_construction_progress"}
         return {"action": "chat", "message": "收到，我在工地随时待命。"}
 
     def terrain_with_metrics(self, purpose: str, payload: dict, *, observation=None, previews=()):
@@ -352,14 +358,17 @@ class HeadlessForgeBridge(ArchitectClient):
             keep_count = self.inherited_keep_on_revise if mode == "revise" else 0
             add_count = total_targets - keep_count
             foundation_count = len(plan.get("terrain", {}).get("foundation", ()))
+            rot_steps = ((plan.get("rotation", 0) // 90) % 4)
+
+            def _world_from_local(loc: list[int]) -> list[int]:
+                lx, ly, lz = loc
+                rx, rz = ((lx, lz), (-lz, lx), (-lx, -lz), (lz, -lx))[rot_steps]
+                return [plan["origin"][0] + rx, plan["origin"][1] + ly, plan["origin"][2] + rz]
+
             changes = [
                 {
                     "local": action["local"],
-                    "world": [
-                        plan["origin"][0] + action["local"][0],
-                        plan["origin"][1] + action["local"][1],
-                        plan["origin"][2] + action["local"][2],
-                    ],
+                    "world": _world_from_local(action["local"]),
                     "category": "keep" if idx < keep_count else "add",
                     "actual": (
                         {"id": action["id"], "properties": action.get("properties", {})}
@@ -593,6 +602,22 @@ class HeadlessM11FullLoopTests(unittest.TestCase):
         sim_daemon = LiveJavaSimDaemon(raw_popen=self._raw_popen, raw_run=self._raw_run)
         self.addCleanup(sim_daemon.close)
 
+        # Cross-verify Python's WorldDigest, ChatActionEnvelope, preview-manifest.json & plan_sha256 in real Java!
+        v1_java_contracts = sim_daemon.request(
+            {
+                "op": "verify_contracts",
+                "world_digest": create_req["world_digest"],
+                "envelope": v1_answer["envelope"],
+                "folder": str(v1_folder),
+                "plan_path": str(v1_plan_path),
+                "design_review": v1_design_review,
+            }
+        )
+        self.assertEqual(v1_java_contracts["verified_plan_sha256"], v1_design_review["plan_sha256"])
+        self.assertEqual(v1_java_contracts["verified_manifest_sha256"], v1_design_review["manifest_sha256"])
+        self.assertIn(f"/architect approve {v1_plan_id}", v1_java_contracts["architect_commands"])
+        self.assertIn(f"/architect skip_shortage {v1_plan_id}", v1_java_contracts["architect_commands"])
+
         start_resp = sim_daemon.request(
             {
                 "op": "start",
@@ -642,6 +667,32 @@ class HeadlessM11FullLoopTests(unittest.TestCase):
             "current_phase": live_progress.current_phase.value,
             "current_cluster_id": live_progress.current_cluster_id,
         }
+        # Guardrail check: mid-build progress question mentioning '圆塔' & '屋顶' must NOT hijack into terrain revise!
+        progress_query_req = {
+            "request_id": str(uuid4()),
+            "player_id": player_id,
+            "site_authorization": site_auth,
+            "site_origin": site_origin,
+            "site_rotation": 0,
+            "dimension": "minecraft:overworld",
+            "position": [248, 84, 34],
+            "facing": "east",
+            "suggested_origin": [248, 84, 34],
+            "approved_area": {"min": [236, 70, 19], "max": [272, 110, 55]},
+            "ground_near_anchor": {"minecraft:grass_block": 16},
+            "available_mod_blocks": deepcopy(self.manor_blueprint["available_mod_blocks"]),
+            "supply": deepcopy(supply),
+            "phase": "BUILDING",
+            "job": active_job,
+            "world_digest": self._make_world_digest(supply, progress=live_progress),
+            "message": "圆塔和屋顶现在建到哪了？进度多少步？",
+        }
+        runtime.handle(progress_query_req)
+        self.assertEqual(len(bridge.published_stages), 1, "Progress query mentioning parts must not trigger revise!")
+        self.assertEqual(len(provider.decide_calls), 1)
+        self.assertIn("1165/6022", bridge.answers[-1]["message"])
+        provider.decide_calls.clear()
+
         revise_req = {
             "request_id": str(uuid4()),
             "player_id": player_id,
@@ -672,7 +723,7 @@ class HeadlessM11FullLoopTests(unittest.TestCase):
         self.assertEqual([purpose for purpose, _ in provider.terrain_calls[-2:]], ["edit", "reflect"])
         self.assertEqual(len(bridge.published_stages), 2)
 
-        v2_mode, v2_staged_plan, _ = bridge.published_stages[-1]
+        v2_mode, v2_staged_plan, v2_design_review = bridge.published_stages[-1]
         self.assertEqual(v2_mode, "revise")
         self.assertEqual(v2_staged_plan["building_id"], v1_staged_plan["building_id"])
         self.assertEqual(v2_staged_plan["building_version"], 2)
@@ -694,6 +745,19 @@ class HeadlessM11FullLoopTests(unittest.TestCase):
         v2_plan_path = v2_folder / "construction-plan.json"
         self.assertTrue(v2_building_path.is_file())
         self.assertTrue(v2_plan_path.is_file())
+
+        v2_java_contracts = sim_daemon.request(
+            {
+                "op": "verify_contracts",
+                "world_digest": revise_req["world_digest"],
+                "envelope": v2_answer["envelope"],
+                "folder": str(v2_folder),
+                "plan_path": str(v2_plan_path),
+                "design_review": v2_design_review,
+            }
+        )
+        self.assertEqual(v2_java_contracts["verified_plan_sha256"], v2_design_review["plan_sha256"])
+        self.assertIn(f"/architect approve {v2_plan_id}", v2_java_contracts["architect_commands"])
 
         # Hot-swap V2 into the live Java simulator at 1,116 placed blocks and run until shortage pause
         swap_resp = sim_daemon.request(
@@ -820,9 +884,22 @@ class HeadlessM11FullLoopTests(unittest.TestCase):
         for pos, blk in building.blocks.items():
             sc = parsed[pos]
             self.assertIsInstance(sc, StepContract)
-            if blk.state.block_id in ("quark:spruce_bookshelf", "quark:dark_oak_bookshelf"):
+            if blk.state.block_id in (
+                "quark:spruce_bookshelf",
+                "quark:dark_oak_bookshelf",
+                "handcrafted:spruce_chair",
+                "handcrafted:spruce_table",
+                "minecraft:lantern",
+            ):
                 self.assertEqual(sc.phase, BuildPhase.FURNISHING)
                 self.assertTrue(sc.defer_on_shortage)
+            elif blk.state.block_id in (
+                "minecraft:spruce_door",
+                "minecraft:glass",
+                "minecraft:light_blue_stained_glass",
+            ):
+                self.assertEqual(sc.phase, BuildPhase.FURNISHING)
+                self.assertFalse(sc.defer_on_shortage, f"Envelope closure {blk.state.block_id} must not defer!")
             elif "shingles" in blk.state.block_id:
                 self.assertEqual(sc.phase, BuildPhase.ROOF)
                 self.assertFalse(sc.defer_on_shortage)

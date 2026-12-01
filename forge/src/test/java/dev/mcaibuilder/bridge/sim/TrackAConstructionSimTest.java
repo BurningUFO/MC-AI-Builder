@@ -480,12 +480,117 @@ public class TrackAConstructionSimTest {
         assertEquals(1, swap.replaceCount());
         assertEquals(3, swap.remainingAddCount());
 
+        CpuConstructionSimulator.CursorState midSwapState = sim.currentCursorState();
+        assertEquals(1, midSwapState.processed());
+        assertEquals(5, midSwapState.totalSteps());
+
         CpuConstructionSimulator.SimulationMetrics done = sim.runUntilBlockedOrComplete();
         assertEquals("COMPLETED", done.status());
         assertEquals(4, done.placedBlocks());
         assertEquals(0, sim.duplicatePlacements());
         assertTrue(done.worldVerified());
+        assertEquals(5, sim.currentCursorState().processed());
+        assertEquals(5, sim.currentCursorState().totalSteps());
         assertEquals("minecraft:oak_planks", world.getBlock(new SimPos(10, 64, 10)).id());
         assertEquals("minecraft:stone_bricks", world.getBlock(new SimPos(10, 64, 13)).id());
+    }
+
+    @Test
+    public void hotSwapHandlesPairedDoorReplacementHandOpenedDoorInheritanceAndSparseRotation() {
+        // 1. Sparse directional state rotation must not leave ghost unrotated keys behind
+        SimBlockState rotatedFence = SimBlockState.of("minecraft:oak_fence", Map.of("north", "true")).rotate(90);
+        assertEquals(Map.of("east", "true"), rotatedFence.properties());
+
+        // 2. Deferrable furnishing predicate must strictly exclude doors, glazing, and structural stairs
+        assertFalse(PhaseClusterScheduler.isDeferrableFurnishing(SimBlockState.of("minecraft:spruce_door")));
+        assertFalse(PhaseClusterScheduler.isDeferrableFurnishing(SimBlockState.of("minecraft:blue_stained_glass")));
+        assertFalse(PhaseClusterScheduler.isDeferrableFurnishing(SimBlockState.of("minecraft:stone_brick_stairs")));
+        assertTrue(PhaseClusterScheduler.isDeferrableFurnishing(SimBlockState.of("quark:spruce_bookshelf")));
+        assertTrue(PhaseClusterScheduler.isDeferrableFurnishing(SimBlockState.of("handcrafted:spruce_chair")));
+        assertTrue(PhaseClusterScheduler.isDeferrableFurnishing(SimBlockState.of("minecraft:lantern")));
+
+        // 3. Paired 2-high door hot-swap: Door #1 hand-opened -> inherited as keep & closed at end;
+        //    Door #2 replaced with dark_oak_door -> both halves atomically removed & re-placed!
+        SimPos origin = new SimPos(0, 64, 0);
+        InMemoryVoxelWorld world = new InMemoryVoxelWorld(
+                new SimPos(-8, 60, -8), new SimPos(8, 72, 8),
+                origin, new SimPos(0, 64, -3), new SimPos(0, 64, -3)
+        );
+        for (int x = -6; x <= 6; x++) {
+            for (int z = -6; z <= 6; z++) {
+                world.setBlock(new SimPos(x, 63, z), SimBlockState.STONE);
+            }
+        }
+
+        JsonObject v1 = new JsonObject();
+        v1.addProperty("schema_version", 2);
+        JsonArray origArr = new JsonArray();
+        origArr.add(0);
+        origArr.add(64);
+        origArr.add(0);
+        v1.add("origin", origArr);
+        v1.addProperty("rotation", 0);
+        JsonArray v1Actions = new JsonArray();
+        for (int dx : new int[]{0, 2}) {
+            for (String half : List.of("lower", "upper")) {
+                JsonObject act = new JsonObject();
+                JsonArray loc = new JsonArray();
+                loc.add(dx);
+                loc.add("lower".equals(half) ? 0 : 1);
+                loc.add(0);
+                act.add("local", loc);
+                act.addProperty("id", "minecraft:spruce_door");
+                JsonObject props = new JsonObject();
+                props.addProperty("facing", "north");
+                props.addProperty("half", half);
+                props.addProperty("hinge", "left");
+                props.addProperty("open", "false");
+                props.addProperty("powered", "false");
+                act.add("properties", props);
+                v1Actions.add(act);
+            }
+        }
+        v1.add("actions", v1Actions);
+
+        List<PhaseClusterScheduler.SimTarget> raw = CpuConstructionSimulator.readBlueprintTargets(v1, origin, 0);
+        List<PhaseClusterScheduler.ScheduledTarget> sched = PhaseClusterScheduler.schedule(raw, Set.of(), List.of());
+        CpuConstructionSimulator sim = new CpuConstructionSimulator(world, sched, Set.of(), false, origin, 0);
+        CpuConstructionSimulator.SimulationMetrics builtV1 = sim.runUntilBlockedOrComplete();
+        assertEquals("COMPLETED", builtV1.status());
+        assertEquals(4, builtV1.placedBlocks());
+
+        // Simulate NPC walking through Door #1 (at x=0) so both halves are currently open=true in world!
+        world.setBlock(new SimPos(0, 64, 0), SimBlockState.of("minecraft:spruce_door",
+                Map.of("facing", "north", "half", "lower", "hinge", "left", "open", "true", "powered", "false")));
+        world.setBlock(new SimPos(0, 65, 0), SimBlockState.of("minecraft:spruce_door",
+                Map.of("facing", "north", "half", "upper", "hinge", "left", "open", "true", "powered", "false")));
+
+        // Build V2: keep Door #1 (x=0) as spruce_door[open=false], replace Door #2 (x=2) with dark_oak_door[hinge=right]!
+        JsonObject v2 = v1.deepCopy();
+        for (var el : v2.getAsJsonArray("actions")) {
+            JsonObject act = el.getAsJsonObject();
+            if (act.getAsJsonArray("local").get(0).getAsInt() == 2) {
+                act.addProperty("id", "minecraft:dark_oak_door");
+                act.getAsJsonObject("properties").addProperty("hinge", "right");
+            }
+        }
+
+        CpuConstructionSimulator.HotSwapSummary swap = sim.applyHotRevision(
+                v2, CpuConstructionSimulator.ScheduleMode.FOUR_PHASE_CLUSTER
+        );
+        assertEquals(4, swap.totalTargets());
+        assertEquals("Hand-opened untouched spruce_door must be inherited as keep", 2, swap.inheritedKeepCount());
+        assertEquals("Replaced 2-high door must schedule both halves for removal", 2, swap.replaceCount());
+        assertEquals(2, swap.remainingAddCount());
+
+        CpuConstructionSimulator.SimulationMetrics done = sim.runUntilBlockedOrComplete();
+        assertEquals("COMPLETED", done.status());
+        assertEquals(4, done.placedBlocks());
+        assertEquals(0, sim.duplicatePlacements());
+        assertTrue(done.worldVerified());
+        assertEquals("false", world.getBlock(new SimPos(0, 64, 0)).properties().get("open"));
+        assertEquals("minecraft:dark_oak_door", world.getBlock(new SimPos(2, 64, 0)).id());
+        assertEquals("minecraft:dark_oak_door", world.getBlock(new SimPos(2, 65, 0)).id());
+        assertEquals("right", world.getBlock(new SimPos(2, 65, 0)).properties().get("hinge"));
     }
 }

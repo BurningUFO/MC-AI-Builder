@@ -312,6 +312,9 @@ public record SimBlockState(String id, Map<String, String> properties) {
         }
         if (properties.containsKey("north") || properties.containsKey("east")
                 || properties.containsKey("south") || properties.containsKey("west")) {
+            for (String side : ring) {
+                updated.remove(side);
+            }
             for (int i = 0; i < 4; i++) {
                 String val = properties.get(ring[i]);
                 if (val != null) {

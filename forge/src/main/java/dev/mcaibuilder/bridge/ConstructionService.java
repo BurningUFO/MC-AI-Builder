@@ -1072,19 +1072,21 @@ final class ConstructionService {
 
     private ChangeReview review(BuildPlan next) {
         site.requireLoaded(level);
-        ChangeReview check = ChangeReview.inspect(level, site, current.plan, next, current.snapshot, current.scaffolds.keySet(), step -> {
+        Set<BlockPos> activeScaffolds = current.scaffolds.keySet();
+        ChangeReview check = ChangeReview.inspect(level, site, current.plan, next, current.snapshot, activeScaffolds, step -> {
             if (next.terrain() != null && step.remove() && !current.snapshot.owns(step.pos())) {
                 throw Wire.conflict("terrain_clearance_changed", "现场有未批准的新增障碍。");
             }
-            requireSafeMutation(step, level.getBlockState(step.pos()), Set.of());
+            BlockState actual = activeScaffolds.contains(step.pos()) ? AIR : level.getBlockState(step.pos());
+            requireSafeMutation(step, actual, Set.of());
         });
         if (current.supply != null) {
             check.report().add("supply", supplySummary(current.supply.owner, check.steps(), 0));
         }
         if (next.terrain() != null) {
-            addTerrainReport(check.report(), next, current.clearancePositions);
+            addTerrainReport(check.report(), next, current.clearancePositions, activeScaffolds);
             if (next.terrain().landings().stream().anyMatch(pos -> !TerrainDesign.plannedStandable(
-                    level, next, current.clearancePositions, pos))) {
+                    level, next, current.clearancePositions, activeScaffolds, pos))) {
                 throw Wire.conflict("terrain_landing_unusable", "改图后批准的站位失去支撑或净空。");
             }
         }
@@ -1092,7 +1094,12 @@ final class ConstructionService {
     }
 
     private void addTerrainReport(JsonObject report, BuildPlan plan, Set<BlockPos> cleared) {
-        report.add("terrain", plan.terrain().facts(level, site, plan, cleared));
+        addTerrainReport(report, plan, cleared, Set.of());
+    }
+
+    private void addTerrainReport(JsonObject report, BuildPlan plan, Set<BlockPos> cleared,
+                                  Set<BlockPos> temporaryScaffolds) {
+        report.add("terrain", plan.terrain().facts(level, site, plan, cleared, temporaryScaffolds));
         JsonObject approved = new JsonObject();
         for (String key : List.of("changes", "terrain", "covered_grass", "preparation")) {
             if (report.has(key)) approved.add(key, report.get(key));
@@ -1272,6 +1279,19 @@ final class ConstructionService {
                 || current.needsScaffoldDirt) {
             return false;
         }
+        JsonObject summary = supplySummary(owner, current.steps, current.cursor);
+        if (!Warehouse.missing(summary)) {
+            current.deferredShortageCount = 0;
+            return false;
+        }
+        Map<String, Integer> availableQuota = new HashMap<>();
+        JsonObject reqs = summary.getAsJsonObject("requirements");
+        for (var entry : reqs.entrySet()) {
+            JsonObject row = entry.getValue().getAsJsonObject();
+            int required = row.get("required").getAsInt();
+            int missing = row.get("missing").getAsInt();
+            availableQuota.put(entry.getKey(), Math.max(0, required - missing));
+        }
         List<WorkStep> buildable = new ArrayList<>();
         List<WorkStep> shortageDeferred = new ArrayList<>();
         int idx = current.cursor;
@@ -1280,8 +1300,17 @@ final class ConstructionService {
             boolean pairedDoor = !step.remove() && step.target().paired()
                     && idx + 1 < current.steps.size()
                     && current.steps.get(idx + 1).pos().equals(step.pos().above());
-            boolean stepMissing = !step.remove() && !worker.hasSupply(step)
-                    && Warehouse.missing(supplySummary(owner, List.of(step), 0));
+            Item neededItem = Warehouse.item(step);
+            String itemId = neededItem == net.minecraft.world.item.Items.AIR ? null : Warehouse.id(neededItem);
+            int units = step.remove() ? 1 : step.target().units();
+            Item potPlant = !step.remove() ? step.target().potPlant() : net.minecraft.world.item.Items.AIR;
+            String potId = potPlant == net.minecraft.world.item.Items.AIR ? null : Warehouse.id(potPlant);
+            boolean stepMissing = false;
+            if (!step.remove() && step.before() != step.after()) {
+                boolean primaryShort = itemId != null && availableQuota.getOrDefault(itemId, 0) < units;
+                boolean potShort = potId != null && availableQuota.getOrDefault(potId, 0) < 1;
+                stepMissing = primaryShort || potShort;
+            }
             if (stepMissing && step.stepContract().deferOnShortage()) {
                 shortageDeferred.add(step);
                 if (pairedDoor) {
@@ -1291,6 +1320,14 @@ final class ConstructionService {
                     idx++;
                 }
             } else {
+                if (!step.remove() && step.before() != step.after()) {
+                    if (itemId != null) {
+                        availableQuota.put(itemId, Math.max(0, availableQuota.getOrDefault(itemId, 0) - units));
+                    }
+                    if (potId != null) {
+                        availableQuota.put(potId, Math.max(0, availableQuota.getOrDefault(potId, 0) - 1));
+                    }
+                }
                 buildable.add(step);
                 if (pairedDoor) {
                     buildable.add(current.steps.get(idx + 1));

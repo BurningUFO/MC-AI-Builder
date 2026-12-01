@@ -306,8 +306,9 @@ public final class CpuConstructionSimulator {
             curPhase = sc.phase();
             curCluster = sc.clusterId();
         }
-        int processed = Math.min(initialClearanceCount + expectedByWorld.size(), clearedBlocks + placedBlocks);
-        int totalSteps = initialClearanceCount + expectedByWorld.size();
+        int remainingClear = Math.max(0, clearanceOrder.size() - clearanceCursor);
+        int totalSteps = clearedBlocks + remainingClear + expectedByWorld.size();
+        int processed = Math.min(totalSteps, clearedBlocks + placedBlocks);
         return new CursorState(
                 processed,
                 totalSteps,
@@ -394,13 +395,42 @@ public final class CpuConstructionSimulator {
             placedByPhase.put(p, 0);
         }
 
+        Set<SimPos> unchangedPositions = new HashSet<>(scheduled.size() * 2);
+        for (PhaseClusterScheduler.ScheduledTarget st : scheduled) {
+            SimPos wp = st.world();
+            SimBlockState actual = activeScaffolds.contains(wp) ? SimBlockState.AIR : world.getBlock(wp);
+            if (ConnectedStateMatcher.matchesInstalledDoor(actual, st.state())) {
+                unchangedPositions.add(wp);
+            }
+        }
+        // Couple 2-block-tall paired targets (doors / double plants) atomically across lower & upper halves.
+        for (PhaseClusterScheduler.ScheduledTarget st : scheduled) {
+            SimPos wp = st.world();
+            if (!unchangedPositions.contains(wp)) {
+                continue;
+            }
+            if (st.state().isDoubleHigh()) {
+                SimPos partner = st.state().isUpperHalf() ? wp.below() : wp.above();
+                if (newPlannedMap.containsKey(partner) && !unchangedPositions.contains(partner)) {
+                    unchangedPositions.remove(wp);
+                }
+            }
+        }
+        for (SimPos rem : List.copyOf(removalsSet)) {
+            SimBlockState prev = world.getBlock(rem);
+            if (prev.isDoubleHigh()) {
+                SimPos partner = prev.isUpperHalf() ? rem.below() : rem.above();
+                unchangedPositions.remove(partner);
+            }
+        }
+
         int keptCount = 0;
         int replaceCount = 0;
         List<PhaseClusterScheduler.ScheduledTarget> nextQueue = new ArrayList<>();
         for (PhaseClusterScheduler.ScheduledTarget st : scheduled) {
             SimPos wp = st.world();
             SimBlockState actual = activeScaffolds.contains(wp) ? SimBlockState.AIR : world.getBlock(wp);
-            if (ConnectedStateMatcher.matches(actual, st.state())) {
+            if (unchangedPositions.contains(wp)) {
                 keptCount++;
                 placedByPhase.merge(st.contract().phase(), 1, Integer::sum);
             } else {
@@ -536,7 +566,7 @@ public final class CpuConstructionSimulator {
             }
 
             SimBlockState actual = world.getBlock(step.world());
-            if (ConnectedStateMatcher.matches(actual, step.state())) {
+            if (ConnectedStateMatcher.matchesInstalledDoor(actual, step.state())) {
                 cursor++;
                 consecutiveDeferrals = 0;
                 continue;
@@ -597,9 +627,21 @@ public final class CpuConstructionSimulator {
             return snapshotMetrics(t0);
         }
 
+        closeHandOpenedDoors();
         status = verifyAllTargets() ? "COMPLETED" : "FAILED";
         pauseReason = "COMPLETED".equals(status) ? null : "world_verification_failed";
         return snapshotMetrics(t0);
+    }
+
+    private void closeHandOpenedDoors() {
+        for (Map.Entry<SimPos, SimBlockState> entry : expectedByWorld.entrySet()) {
+            SimBlockState expected = entry.getValue();
+            SimBlockState actual = world.getBlock(entry.getKey());
+            if (!ConnectedStateMatcher.matches(actual, expected)
+                    && ConnectedStateMatcher.matchesInstalledDoor(actual, expected)) {
+                world.setBlock(entry.getKey(), expected);
+            }
+        }
     }
 
     public SimulationMetrics resumeUntilComplete() {

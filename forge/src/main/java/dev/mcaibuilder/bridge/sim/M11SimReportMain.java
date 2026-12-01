@@ -5,6 +5,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.mcaibuilder.bridge.contracts.BuildPhase;
+import dev.mcaibuilder.bridge.contracts.ChatActionButton;
+import dev.mcaibuilder.bridge.contracts.ChatActionEnvelope;
+import dev.mcaibuilder.bridge.contracts.ContractWire;
 import dev.mcaibuilder.bridge.contracts.PlanContract;
 import dev.mcaibuilder.bridge.contracts.StepContract;
 import dev.mcaibuilder.bridge.contracts.WorldDigest;
@@ -12,10 +15,14 @@ import dev.mcaibuilder.bridge.contracts.WorldDigest;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.EnumSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -147,6 +154,46 @@ public final class M11SimReportMain {
         }
     }
 
+    private static String fileSha256(Path file) throws IOException {
+        if (!Files.isRegularFile(file)) {
+            throw new IllegalArgumentException("Missing expected artifact file: " + file);
+        }
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
+        } catch (NoSuchAlgorithmException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    private static String verifyPreviewManifestOffline(Path folder) throws IOException {
+        Path manifestFile = folder.resolve("preview-manifest.json");
+        String rawManifestSha = fileSha256(manifestFile);
+        JsonObject proof = JsonParser.parseString(Files.readString(manifestFile, StandardCharsets.UTF_8)).getAsJsonObject();
+        JsonObject files = ContractWire.requireObject(proof.get("files"), "preview-manifest.files");
+        for (String req : List.of("materials.json", "reflection.json", "review.json")) {
+            String expected = ContractWire.requireString(files.get(req), "manifest.files." + req, 64);
+            String actual = fileSha256(folder.resolve(req));
+            if (!expected.equals(actual)) {
+                throw new IllegalArgumentException("Checksum mismatch for " + req);
+            }
+        }
+        for (Map.Entry<String, JsonElement> entry : files.entrySet()) {
+            String name = entry.getKey();
+            if (name.contains("/") || name.contains("\\") || name.contains("..")) {
+                throw new IllegalArgumentException("Unsafe manifest filename: " + name);
+            }
+            String expected = ContractWire.requireString(entry.getValue(), "manifest.files." + name, 64);
+            if (!expected.equals(fileSha256(folder.resolve(name)))) {
+                throw new IllegalArgumentException("Checksum mismatch for " + name);
+            }
+        }
+        String buildingSha = ContractWire.requireString(proof.get("building_sha256"), "building_sha256", 64);
+        if (!buildingSha.equals(fileSha256(folder.resolve("building.json")))) {
+            throw new IllegalArgumentException("building_sha256 mismatch in preview-manifest.json");
+        }
+        return rawManifestSha;
+    }
+
     private static JsonObject cursorProgressJson(String jobId,
                                                  String stateWire,
                                                  CpuConstructionSimulator.CursorState cs) {
@@ -166,6 +213,7 @@ public final class M11SimReportMain {
 
     private static void runInteractiveSession() throws IOException {
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        PrintStream utf8Out = new PrintStream(System.out, true, StandardCharsets.UTF_8);
         CpuConstructionSimulator sim = null;
         String currentJobId = null;
         SimPos currentOrigin = null;
@@ -182,8 +230,8 @@ public final class M11SimReportMain {
             if ("quit".equals(op)) {
                 JsonObject bye = new JsonObject();
                 bye.addProperty("ok", true);
-                System.out.println(bye);
-                System.out.flush();
+                utf8Out.println(bye);
+                utf8Out.flush();
                 return;
             }
             JsonObject resp = new JsonObject();
@@ -300,14 +348,51 @@ public final class M11SimReportMain {
                             resp.add("inspected_blocks", inspected);
                         }
                     }
+                    case "verify_contracts" -> {
+                        resp.addProperty("ok", true);
+                        if (cmd.has("world_digest") && !cmd.get("world_digest").isJsonNull()) {
+                            WorldDigest parsedDigest = WorldDigest.fromJson(cmd.getAsJsonObject("world_digest"));
+                            resp.add("world_digest_roundtrip", parsedDigest.toJson());
+                        }
+                        if (cmd.has("envelope") && !cmd.get("envelope").isJsonNull()) {
+                            ChatActionEnvelope parsedEnv = ChatActionEnvelope.fromJson(cmd.getAsJsonObject("envelope"));
+                            JsonArray commands = new JsonArray();
+                            for (ChatActionButton btn : parsedEnv.buttons()) {
+                                commands.add(btn.toArchitectCommand());
+                            }
+                            resp.add("envelope_roundtrip", parsedEnv.toJson());
+                            resp.add("architect_commands", commands);
+                        }
+                        if (cmd.has("folder") && cmd.has("plan_path") && cmd.has("design_review")) {
+                            Path folder = Path.of(cmd.get("folder").getAsString());
+                            JsonObject plan = readJsonFile(cmd.get("plan_path").getAsString());
+                            JsonObject proof = cmd.getAsJsonObject("design_review");
+                            String computedPlanSha = ContractWire.sha256(plan);
+                            String declaredPlanSha = ContractWire.requireString(proof.get("plan_sha256"), "plan_sha256", 64);
+                            if (!computedPlanSha.equals(declaredPlanSha)) {
+                                throw new IllegalArgumentException(
+                                        "Java ContractWire.sha256(plan) mismatch: " + computedPlanSha + " != " + declaredPlanSha
+                                );
+                            }
+                            String computedManifestSha = verifyPreviewManifestOffline(folder);
+                            String declaredManifestSha = ContractWire.requireString(
+                                    proof.get("manifest_sha256"), "manifest_sha256", 64
+                            );
+                            if (!computedManifestSha.equals(declaredManifestSha)) {
+                                throw new IllegalArgumentException("manifest_sha256 mismatch");
+                            }
+                            resp.addProperty("verified_plan_sha256", computedPlanSha);
+                            resp.addProperty("verified_manifest_sha256", computedManifestSha);
+                        }
+                    }
                     default -> throw new IllegalArgumentException("Unsupported interactive op: " + op);
                 }
             } catch (RuntimeException | IOException err) {
                 resp.addProperty("ok", false);
                 resp.addProperty("error", err.getClass().getSimpleName() + ": " + err.getMessage());
             }
-            System.out.println(resp);
-            System.out.flush();
+            utf8Out.println(resp);
+            utf8Out.flush();
         }
     }
 
@@ -320,6 +405,7 @@ public final class M11SimReportMain {
         if (!Files.isDirectory(fixtures)) {
             fixtures = Path.of("..", "tests", "fixtures", "m11_manor");
         }
-        System.out.println(runM11Benchmark(fixtures).toString());
+        PrintStream utf8Out = new PrintStream(System.out, true, StandardCharsets.UTF_8);
+        utf8Out.println(runM11Benchmark(fixtures).toString());
     }
 }

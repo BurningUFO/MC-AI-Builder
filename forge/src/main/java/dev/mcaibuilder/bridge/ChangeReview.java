@@ -41,8 +41,7 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
             BuildPlan.Target wanted = next.at(pos);
             BlockState actual = temporaryScaffolds.contains(pos) ? AIR : level.getBlockState(pos);
             BlockState desired = goal(wanted);
-            boolean unchanged = ConstructionService.matches(actual, desired)
-                    || (next.terrain() == null && next.localized() && ConstructionService.matches(goal(old.at(pos)), desired));
+            boolean unchanged = cellUnchanged(level, snapshot, temporaryScaffolds, old, next, pos, wanted, actual, desired);
             if (wanted == null && !snapshot.owns(pos)) {
                 continue;
             }
@@ -130,6 +129,40 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
         report.add("counts", totals);
         report.add("changes", changes);
         return new ChangeReview(report, List.copyOf(removals), counts.get("conflict"));
+    }
+
+    private static boolean cellUnchanged(ServerLevel level, SiteSnapshot snapshot, Set<BlockPos> temporaryScaffolds,
+                                         BuildPlan old, BuildPlan next, BlockPos pos,
+                                         BuildPlan.Target wanted, BlockState actual, BlockState desired) {
+        if (!singleCellMatches(snapshot, old, next, pos, wanted, actual, desired)) {
+            return false;
+        }
+        if (wanted != null && (wanted.paired() || wanted.upper())) {
+            BlockPos partnerPos = wanted.upper() ? pos.below() : pos.above();
+            BuildPlan.Target partnerWanted = next.at(partnerPos);
+            if (partnerWanted != null) {
+                BlockState partnerActual = temporaryScaffolds.contains(partnerPos) ? AIR : level.getBlockState(partnerPos);
+                if (!singleCellMatches(snapshot, old, next, partnerPos, partnerWanted, partnerActual, goal(partnerWanted))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean singleCellMatches(SiteSnapshot snapshot, BuildPlan old, BuildPlan next, BlockPos pos,
+                                             BuildPlan.Target wanted, BlockState actual, BlockState desired) {
+        if (wanted != null ? wanted.matches(actual) : ConstructionService.matches(actual, desired)) {
+            return true;
+        }
+        if (wanted != null && wanted.replica()
+                && actual.getBlock() instanceof net.minecraft.world.level.block.DoorBlock
+                && snapshot.owns(wanted.upper() ? pos.below() : pos)
+                && ProjectBlocks.alignDoorOpen(actual, desired) == desired) {
+            return true;
+        }
+        return next.terrain() == null && next.localized()
+                && ConstructionService.matches(goal(old.at(pos)), desired);
     }
 
     private static BlockState goal(BuildPlan.Target target) {

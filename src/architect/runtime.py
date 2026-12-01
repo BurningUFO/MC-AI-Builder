@@ -22,7 +22,7 @@ from src.architect.diagnostics import diagnose
 from src.architect.providers import DESIGN, FixtureProvider, ModelCancelled, ModelError
 from src.assets.projects import ProjectError
 from src.construction.client import BridgeClient, BridgeError
-from src.construction.plan import make_plan
+from src.construction.plan import infer_step_contracts, make_plan
 from src.construction.review_preview import preview_review
 from src.core.building import Building, write_json
 from src.core.contracts import ChatActionButton, ChatActionEnvelope
@@ -39,11 +39,15 @@ READ_ONLY_OR_CONTROL_RE = re.compile(
     r"|(?:能做什么|介绍一下|what can you|capabilities|有哪些.*(?:项目|建筑)|项目库|list projects)"
 )
 PURE_QUERY_RE = re.compile(
-    r"(?is)(?:进度|施工状态|建到哪|完成了吗|多少步|多少格|progress|status|还缺|缺多少|缺什么|材料够|盘点.*箱子|material shortage)"
+    r"(?is)(?:进度|施工状态|建到哪|建好了吗|完成了吗|多少步|多少格|progress|status"
+    r"|还缺|缺多少|缺什么|材料够|盘点.*箱子|material shortage)"
+)
+SHORTAGE_CONSULT_RE = re.compile(
+    r"(?is)(?:跳过.*软装|还没做够|材料还没|能不能先跳过|skip.*shortage)"
 )
 REVISION_INTENT_RE = re.compile(
-    r"(?is)(?:改|换|替换|调整|换成|改成|设为|重做|拓宽|加宽|加高|降低|去掉|删掉|移开|补上|增加|加上"
-    r"|窗户|玻璃|屋顶|外墙|墙面|台阶|楼梯|入口|大门|圆塔|塔楼|阳台|栏杆|烟囱"
+    r"(?is)(?:改|换|替换|调整|换成|改成|设为|改用|换用|重做|拓宽|加宽|加高|降低|去掉|删掉|移开|补上|增加|加上"
+    r"|(?:窗户|玻璃|屋顶|外墙|墙面|墙壁|地板|地面|台阶|楼梯|入口|大门|房门|圆塔|塔楼|阳台|栏杆|烟囱)\S{0,8}(?:用|铺|砌|装)"
     r"|replace|swap|change|revise|modify|adjust)"
 )
 NEW_BUILD_INTENT_RE = re.compile(
@@ -205,7 +209,8 @@ class SessionStore:
         version = max(largest or 0, from_version) + 1
         params = parameters if isinstance(parameters, dict) else asdict(parameters)
         plan = make_plan(model, building_id=building_id, version=version, origin=origin, rotation=rotation,
-                         lighting=params.get("lighting", "none") != "none", localized=action == "surgical_edit",
+                         lighting=params.get("lighting", "none") != "none",
+                         localized=action == "surgical_edit" and terrain is None,
                          source_project=source_project, schema_version=schema_version, step_contracts=step_contracts)
         plan["plan_id"] = plan_id
         if worksite_order is not None:
@@ -598,7 +603,7 @@ class Runtime:
             return None
         if self.projects is not None and self.projects.conversation_intent(message) is not None:
             return None
-        if READ_ONLY_OR_CONTROL_RE.search(message):
+        if READ_ONLY_OR_CONTROL_RE.search(message) or SHORTAGE_CONSULT_RE.search(message):
             return None
         if PURE_QUERY_RE.search(message) and not REVISION_INTENT_RE.search(message):
             return None
@@ -951,11 +956,23 @@ class Runtime:
         surgical.apply_edit(model, prior, edit, gaze)
         if model.blocks == before:
             raise DesignError("这处已经用上了你选择的材料。")
+        terrain_meta = plan.get("terrain")
+        schema_ver = plan.get("schema_version")
+        contracts = (
+            infer_step_contracts(
+                model,
+                foundation=[tuple(pos) for pos in (terrain_meta or {}).get("foundation", ())],
+            )
+            if isinstance(schema_ver, int) and schema_ver >= 2
+            else None
+        )
         return self.store.reserve(self.proposal_id(request["request_id"]), plan["building_id"], plan["building_version"],
                                   model, plan["origin"], plan["rotation"], prior["parameters"], intent["action"],
                                   kind=prior["kind"], footing=prior.get("footing"),
                                   source_project=plan.get("source_project"), edits=[*prior.get("edits", []), {"edit": edit, "gaze": gaze}],
-                                  goal=prior.get("goal", ""), player_update=self.clean(request.get("message", "")))
+                                  goal=prior.get("goal", ""), player_update=self.clean(request.get("message", "")),
+                                  terrain=terrain_meta, terrain_design=prior.get("terrain_design"),
+                                  schema_version=schema_ver, step_contracts=contracts)
 
     def review(self, request_id, mode, plan=None, *, observation_reason="", player_id=None, proposal_message="",
                report=None, ready=False, request=None):

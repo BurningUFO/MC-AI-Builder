@@ -133,7 +133,8 @@ public final class PhaseClusterScheduler {
             }
             BuildPhase phase = classifyPhase(t, byLocal, byWorld, foundationSet, circulationStairsWorld, maxWallTopY, minLocalY);
             phaseByWorld.put(t.world, phase);
-            deferByWorld.put(t.world, phase == BuildPhase.FURNISHING && isDeferrableFurnishing(t.state));
+            deferByWorld.put(t.world, phase == BuildPhase.FURNISHING
+                    && (isDeferrableFurnishing(t.state) || isNonRoofBottomStair(t)));
         }
 
         // 3. 0-1 BFS ground-support closure: ensure EVERY FOUNDATION_STAIRS block (ground piers, Floor-1 subfloor,
@@ -619,20 +620,36 @@ public final class PhaseClusterScheduler {
         return false;
     }
 
+    private static final List<String> DEFERRABLE_FURNISHING_HINTS = List.of(
+            "bookshelf", "chair", "table", "bench", "stool", "desk", "shelf", "shelves", "counter",
+            "cupboard", "drawer", "cabinet", "couch", "sofa", "bed", "carpet", "rug", "banner",
+            "painting", "item_frame", "flower_pot", "potted_", "candle", "chandelier", "cushion",
+            "curtain", "trophy", "statue", "lectern", "enchanting_table", "jukebox", "note_block",
+            "bell", "armor_stand", "hanging_sign"
+    );
+
     public static boolean isDeferrableFurnishing(SimBlockState state) {
         if (state == null || state.isAir()) {
             return false;
         }
         String p = state.path();
-        return p.contains("bookshelf")
-                || p.endsWith("_table") || p.endsWith("_chair") || p.endsWith("_bench")
-                || p.endsWith("_couch") || p.endsWith("_sofa") || p.endsWith("_stool")
-                || p.endsWith("_bed") || p.endsWith("_desk") || p.endsWith("_cabinet")
-                || p.endsWith("_drawer") || p.endsWith("_carpet") || p.endsWith("_banner")
-                || "flower_pot".equals(p) || p.startsWith("potted_")
-                || state.isLight() || state.isStair()
+        if (state.isDoor() || p.endsWith("_trapdoor") || p.endsWith("_fence")
+                || p.endsWith("_wall") || p.endsWith("_gate")
                 || "glass".equals(p) || p.endsWith("_stained_glass") || p.endsWith("_pane")
-                || state.isDoor() || p.endsWith("_trapdoor");
+                || "iron_bars".equals(p) || p.endsWith("_bars")
+                || "crafting_table".equals(p) || "furnace".equals(p)
+                || "barrel".equals(p) || "chest".equals(p)) {
+            return false;
+        }
+        if (state.isLight()) {
+            return true;
+        }
+        for (String hint : DEFERRABLE_FURNISHING_HINTS) {
+            if (p.contains(hint)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void scheduleFoundationStairs(List<SimTarget> items,
@@ -1000,7 +1017,7 @@ public final class PhaseClusterScheduler {
             String defaultCid = clusterToken("furn", ck);
             for (SimTarget t : group) {
                 String cid = explicitCluster.getOrDefault(t.world, defaultCid);
-                boolean defer = deferByWorld.getOrDefault(t.world, true);
+                boolean defer = deferByWorld.getOrDefault(t.world, isDeferrableFurnishing(t.state));
                 StepContract sc = new StepContract(BuildPhase.FURNISHING, cid, defer);
                 stage.add(new ScheduledTarget(t.index, t.local, t.world, t.state, sc));
             }

@@ -118,4 +118,27 @@ public final class ConnectedStateMatcher {
         }
         return true;
     }
+
+    /**
+     * Matches an installed hand-openable door whose {@code open} state may be temporarily toggled
+     * during construction traversal while strictly preserving block ID, facing, half, hinge, and powered.
+     */
+    public static boolean matchesInstalledDoor(SimBlockState actual, SimBlockState expected) {
+        if (matches(actual, expected)) {
+            return true;
+        }
+        if (actual == null || expected == null
+                || !actual.isHandOpenableDoor() || !expected.isHandOpenableDoor()
+                || !Objects.equals(actual.id(), expected.id())) {
+            return false;
+        }
+        Map<String, String> aligned = new LinkedHashMap<>(actual.properties());
+        String expectedOpen = expected.properties().get("open");
+        if (expectedOpen != null) {
+            aligned.put("open", expectedOpen);
+        } else {
+            aligned.remove("open");
+        }
+        return matches(SimBlockState.of(actual.id(), aligned), expected);
+    }
 }

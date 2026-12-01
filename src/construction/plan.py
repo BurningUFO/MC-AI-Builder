@@ -44,11 +44,20 @@ _FURNISHING_SUFFIXES = (
 )
 _FURNISHING_EXACT = frozenset({
     "flower_pot", "crafting_table", "furnace", "barrel", "chest", "lectern", "enchanting_table",
+    "jukebox", "note_block", "bell",
 })
-_DEFERRABLE_SUFFIXES = (
-    "_table", "_chair", "_bench", "_couch", "_sofa", "_stool", "_bed",
-    "_desk", "_cabinet", "_drawer", "_carpet", "_banner",
-    "_stained_glass", "_pane", "_trapdoor", "_door", "_stairs",
+_DEFERRABLE_KEYWORDS = (
+    "bookshelf", "chair", "table", "bench", "stool", "desk", "shelf", "shelves", "counter",
+    "cupboard", "drawer", "cabinet", "couch", "sofa", "bed", "carpet", "rug", "banner",
+    "painting", "item_frame", "flower_pot", "potted_", "candle", "chandelier", "cushion",
+    "curtain", "trophy", "statue", "lectern", "enchanting_table", "jukebox", "note_block",
+    "bell", "armor_stand", "hanging_sign",
+)
+_NON_DEFERRABLE_EXACT = frozenset({
+    "glass", "iron_bars", "crafting_table", "furnace", "barrel", "chest",
+})
+_NON_DEFERRABLE_SUFFIXES = (
+    "_door", "_trapdoor", "_fence", "_wall", "_gate", "_stained_glass", "_pane", "_bars",
 )
 
 
@@ -63,15 +72,13 @@ def _is_non_roof_bottom_stair(state: BlockState) -> bool:
     return dict(state.properties).get("half") != "top"
 
 
-def _is_deferrable_furnishing_state(state: BlockState) -> bool:
+def _is_deferrable_furnishing_state(state: BlockState, *, allow_decor_stair: bool = False) -> bool:
     path = _block_path(state.block_id)
-    return (
-        "bookshelf" in path
-        or path in _LIGHT_PATHS
-        or path in ("flower_pot", "glass")
-        or path.startswith("potted_")
-        or path.endswith(_DEFERRABLE_SUFFIXES)
-    )
+    if path in _NON_DEFERRABLE_EXACT or path.endswith(_NON_DEFERRABLE_SUFFIXES):
+        return False
+    if path in _LIGHT_PATHS or (allow_decor_stair and _is_non_roof_bottom_stair(state)):
+        return True
+    return any(keyword in path for keyword in _DEFERRABLE_KEYWORDS)
 
 
 def infer_step_contracts(
@@ -136,7 +143,7 @@ def infer_step_contracts(
             contracts[pos] = StepContract(
                 BuildPhase.FURNISHING,
                 None,
-                _is_deferrable_furnishing_state(state),
+                _is_deferrable_furnishing_state(state, allow_decor_stair=True),
             )
         elif (
             "shingles" in path

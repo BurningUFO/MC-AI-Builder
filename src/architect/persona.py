@@ -46,11 +46,14 @@ FURNISHING_KEYWORDS = (
     "trophy",
     "statue",
     "lectern",
+    "enchanting_table",
     "jukebox",
     "note_block",
     "bell",
     "armor_stand",
     "hanging_sign",
+    "lantern",
+    "torch",
 )
 
 STRUCTURAL_TIMBER_HINTS = ("_planks", "_log", "_wood", "_stem", "_hyphae", "_stairs", "_slab")
@@ -77,7 +80,10 @@ def is_deferrable_furnishing(item_id: str) -> bool:
     if not isinstance(item_id, str) or not item_id:
         return False
     path = item_id.split(":", 1)[-1].lower()
-    if path.endswith(("_door", "_trapdoor", "_fence", "_wall", "_gate")):
+    if (
+        path in ("glass", "iron_bars", "crafting_table", "furnace", "barrel", "chest")
+        or path.endswith(("_door", "_trapdoor", "_fence", "_wall", "_gate", "_stained_glass", "_pane", "_bars"))
+    ):
         return False
     return any(keyword in path for keyword in FURNISHING_KEYWORDS)
 

@@ -433,7 +433,8 @@ final class ArchitectService {
             "bookshelf", "chair", "table", "bench", "stool", "desk", "shelf", "shelves", "counter",
             "cupboard", "drawer", "cabinet", "couch", "sofa", "bed", "carpet", "rug", "banner",
             "painting", "item_frame", "flower_pot", "potted_", "candle", "chandelier", "cushion",
-            "curtain", "trophy", "statue", "lectern", "jukebox", "note_block", "bell", "armor_stand", "hanging_sign"
+            "curtain", "trophy", "statue", "lectern", "enchanting_table", "jukebox", "note_block",
+            "bell", "armor_stand", "hanging_sign", "lantern", "torch"
     );
 
     private static boolean isDeferrableFurnishing(String itemId) {
@@ -442,8 +443,11 @@ final class ArchitectService {
         }
         int colon = itemId.indexOf(':');
         String path = (colon >= 0 ? itemId.substring(colon + 1) : itemId).toLowerCase(java.util.Locale.ROOT);
-        if (path.endsWith("_door") || path.endsWith("_trapdoor") || path.endsWith("_fence")
-                || path.endsWith("_wall") || path.endsWith("_gate")) {
+        if (path.equals("glass") || path.equals("iron_bars") || path.equals("crafting_table")
+                || path.equals("furnace") || path.equals("barrel") || path.equals("chest")
+                || path.endsWith("_door") || path.endsWith("_trapdoor") || path.endsWith("_fence")
+                || path.endsWith("_wall") || path.endsWith("_gate") || path.endsWith("_stained_glass")
+                || path.endsWith("_pane") || path.endsWith("_bars")) {
             return false;
         }
         for (String hint : FURNISHING_HINTS) {
@@ -651,9 +655,13 @@ final class ArchitectService {
             parseUuid(tokens[0]);
             String swapPrompt;
             if (tokens.length >= 3) {
-                String fromItem = ContractWire.requireSafeToken(tokens[1], "from");
-                String toItem = ContractWire.requireSafeToken(tokens[2], "to");
-                swapPrompt = "请将方案中的 " + fromItem + " 局部替换为 " + toItem;
+                try {
+                    String fromItem = ContractWire.requireSafeToken(tokens[1], "from");
+                    String toItem = ContractWire.requireSafeToken(tokens[2], "to");
+                    swapPrompt = "请将方案中的 " + fromItem + " 局部替换为 " + toItem;
+                } catch (IllegalArgumentException badToken) {
+                    throw Wire.invalid("替换材料标识格式无效。");
+                }
             } else {
                 swapPrompt = "请将方案中的紧缺材料替换为附近箱子已备齐的同类材料";
             }
@@ -1391,7 +1399,11 @@ final class ArchitectService {
             byte[] bytes = Files.readAllBytes(manifest);
             JsonObject proof = Wire.object(JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)), "preview manifest");
             JsonObject checksums = Wire.object(proof.get("files"), "preview manifest files");
-            boolean renderSkipped = "skip".equalsIgnoreCase(System.getenv("MC_AI_BUILDER_RENDER_MODE"));
+            String manifestMode = proof.has("render_mode") && proof.get("render_mode").isJsonPrimitive()
+                    ? proof.get("render_mode").getAsString() : "";
+            boolean jvmSkip = "skip".equalsIgnoreCase(System.getenv("MC_AI_BUILDER_RENDER_MODE"))
+                    || "skip".equalsIgnoreCase(System.getProperty("mc_ai_builder.render_mode"));
+            boolean renderSkipped = jvmSkip && !"blender".equalsIgnoreCase(manifestMode);
             var names = new ArrayList<>(List.of("materials.json", "reflection.json"));
             if (!renderSkipped) {
                 names.addAll(List.of("proposed.png", "proposed-rear.png", "revision-review.blend"));
