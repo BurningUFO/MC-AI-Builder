@@ -3,6 +3,7 @@ package dev.mcaibuilder.bridge.sim;
 /**
  * Pure registry-free 3D grid interface decoupling stance search, raycast support-face selection,
  * 3D voxel A* pathfinding, sneak judgment, and scaffold placement/removal from {@code ServerLevel}.
+ * Strictly enforces 2-block standing headroom matching {@code FakePlayersWorker} ({@code 0.6 x 1.8}).
  */
 public interface VoxelWorldView {
     boolean inBounds(SimPos pos);
@@ -73,35 +74,6 @@ public interface VoxelWorldView {
             return false;
         }
         return isTraversableFoot(feet) && isTraversableFoot(feet.above());
-    }
-
-    default boolean canCrawl(SimPos feet) {
-        if (!canTravelAt(feet) || !inBounds(feet.below()) || !inBounds(feet.above())) {
-            return false;
-        }
-        if (!hasWalkableFloor(getBlock(feet.below())) || !isPassable(feet)) {
-            return false;
-        }
-        return !isPassable(feet.above());
-    }
-
-    default boolean canTraverseCrawl(SimPos feet) {
-        if (!canTravelAt(feet) || !inBounds(feet.below())) {
-            return false;
-        }
-        return hasWalkableFloor(getBlock(feet.below())) && isTraversableFoot(feet);
-    }
-
-    default boolean canOccupy(SimPos feet) {
-        return canStand(feet) || canCrawl(feet);
-    }
-
-    default double eyeHeightAt(SimPos feet) {
-        return canStand(feet) ? 1.62 : 0.40;
-    }
-
-    default double actorHeightAt(SimPos feet) {
-        return canStand(feet) ? 1.80 : 0.60;
     }
 
     default double standY(SimPos feet) {

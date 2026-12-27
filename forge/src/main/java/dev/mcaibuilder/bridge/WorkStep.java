@@ -100,7 +100,8 @@ record WorkStep(BuildPlan.Target target, BlockState before, boolean remove, bool
             }
             case "place" -> {
                 BuildPlan.Target target = plan.at(pos);
-                if (target == null || target.state() != after || (!before.isAir() && before != after)) {
+                if (target == null || !target.matches(after)
+                        || (!before.isAir() && !target.matches(before) && !ConstructionService.matches(before, after))) {
                     throw Wire.invalid("Unsafe placement in the journal");
                 }
                 final StepContract contract;

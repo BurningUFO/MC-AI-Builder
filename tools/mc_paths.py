@@ -72,8 +72,11 @@ def update_latest(target, latest=None):
         if os.path.lexists(latest):
             if not is_junction(latest):
                 return False
-            if latest.resolve() == Path(target).resolve():
-                return True
+            try:
+                if latest.resolve() == Path(target).resolve():
+                    return True
+            except OSError:
+                pass
             os.rmdir(latest)  # removes the junction entry only
         result = subprocess.run(["cmd", "/c", "mklink", "/J", str(latest), str(Path(target).resolve())],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,

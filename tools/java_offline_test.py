@@ -55,9 +55,30 @@ def offline_classpath_jars() -> list[Path]:
     gson_candidates = sorted((GRADLE_CACHE / "caches" / "modules-2" / "files-2.1").rglob("gson-2.10*.jar"))
     gson_jar = gson_candidates[-1] if gson_candidates else _find_cached_jar(wrapper_dists, "gson-*.jar")
     jars = [junit_jar, hamcrest_jar, gson_jar]
+    modules_cache = GRADLE_CACHE / "caches" / "modules-2" / "files-2.1"
+    for pattern in (
+        "fastutil-8.5*.jar",
+        "brigadier-*.jar",
+        "datafixerupper-*.jar",
+        "authlib-*.jar",
+        "logging-1*.jar",
+        "joml-1*.jar",
+        "commons-lang3-3*.jar",
+        "guava-31*.jar",
+        "slf4j-api-2*.jar",
+        "log4j-api-2*.jar",
+        "log4j-core-2*.jar",
+        "log4j-slf4j2-impl-2*.jar",
+    ):
+        candidates = [p for p in sorted(modules_cache.rglob(pattern)) if not p.name.endswith("-sources.jar")]
+        if candidates:
+            jars.append(candidates[-1])
     mapped_mc = sorted((GRADLE_CACHE / "caches" / "forge_gradle").rglob("forge-1.20.1-*_mapped_official_1.20.1.jar"))
     if mapped_mc:
         jars.append(mapped_mc[-1])
+    mapped_players = sorted((GRADLE_CACHE / "caches" / "forge_gradle").rglob("players-forge-1.20.1-*_mapped_official_1.20.1.jar"))
+    if mapped_players:
+        jars.append(mapped_players[-1])
     return jars
 
 
@@ -69,23 +90,50 @@ def offline_pure_sources() -> list[Path]:
     ]
 
 
+def _any_main_source_stale() -> bool:
+    if not MAIN_CLASSES.is_dir() or not any(MAIN_CLASSES.rglob("*.class")):
+        return True
+    for src in MAIN_SRC.rglob("*.java"):
+        rel_class = MAIN_CLASSES / src.relative_to(MAIN_SRC).with_suffix(".class")
+        if not rel_class.is_file() or src.stat().st_mtime_ns > rel_class.stat().st_mtime_ns:
+            return True
+    return False
+
+
 def ensure_main_classes(javac: Path, jars: list[Path]) -> list[Path]:
     pure_sources = [src for src in offline_pure_sources() if src.is_file()]
-    has_gradle_classes = MAIN_CLASSES.is_dir() and any(MAIN_CLASSES.rglob("*.class"))
-    if has_gradle_classes:
-        stale = False
-        for src in pure_sources:
+    pure_set = {src.resolve() for src in pure_sources}
+    non_pure_stale = not MAIN_CLASSES.is_dir() or not any(MAIN_CLASSES.rglob("*.class"))
+    if not non_pure_stale:
+        for src in MAIN_SRC.rglob("*.java"):
+            if src.resolve() in pure_set:
+                continue
             rel_class = MAIN_CLASSES / src.relative_to(MAIN_SRC).with_suffix(".class")
             if not rel_class.is_file() or src.stat().st_mtime_ns > rel_class.stat().st_mtime_ns:
-                stale = True
+                non_pure_stale = True
                 break
-        if not stale:
-            return [MAIN_CLASSES]
+
+    if non_pure_stale:
+        gradlew = ROOT / "forge" / ("gradlew.bat" if os.name == "nt" else "gradlew")
+        if gradlew.is_file():
+            env = dict(os.environ)
+            env["JAVA_HOME"] = str(javac.parent.parent)
+            env["GRADLE_USER_HOME"] = str(GRADLE_CACHE)
+            subprocess.run(
+                [str(gradlew), "compileJava", "--offline", "--no-daemon"],
+                cwd=ROOT / "forge",
+                env=env,
+                check=True,
+            )
+
+    has_gradle_classes = MAIN_CLASSES.is_dir() and any(MAIN_CLASSES.rglob("*.class"))
+    if has_gradle_classes and not _any_main_source_stale():
+        return [MAIN_CLASSES]
 
     if FALLBACK_MAIN_CLASSES.exists():
         shutil.rmtree(FALLBACK_MAIN_CLASSES)
     FALLBACK_MAIN_CLASSES.mkdir(parents=True, exist_ok=True)
-    cp_entries = [*( [str(MAIN_CLASSES)] if has_gradle_classes else [] ), *(str(j) for j in jars)]
+    cp_entries = [*([str(MAIN_CLASSES)] if has_gradle_classes else []), *(str(j) for j in jars)]
     cp = os.pathsep.join(cp_entries)
     subprocess.run(
         [str(javac), "-encoding", "UTF-8", "--release", "17", "-cp", cp, "-d", str(FALLBACK_MAIN_CLASSES),
@@ -96,7 +144,7 @@ def ensure_main_classes(javac: Path, jars: list[Path]) -> list[Path]:
     return [FALLBACK_MAIN_CLASSES, MAIN_CLASSES] if has_gradle_classes else [FALLBACK_MAIN_CLASSES]
 
 
-def run_offline_java_tests(java_home: Path | None = None) -> int:
+def run_offline_java_tests(java_home: Path | None = None, class_filter: str | None = None) -> int:
     started = perf_counter()
     jdk = find_java_home(java_home)
     exe_suffix = ".exe" if os.name == "nt" else ""
@@ -126,7 +174,9 @@ def run_offline_java_tests(java_home: Path | None = None) -> int:
     for src in test_sources:
         rel = src.relative_to(TEST_SRC).with_suffix("")
         if rel.name.endswith("Test") or rel.name.endswith("Tests"):
-            test_class_names.append(".".join(rel.parts))
+            fqcn = ".".join(rel.parts)
+            if class_filter is None or class_filter in fqcn:
+                test_class_names.append(fqcn)
 
     if not test_class_names:
         raise RuntimeError(f"No *Test.java classes found under {TEST_SRC}")
@@ -162,8 +212,9 @@ def run_offline_java_tests(java_home: Path | None = None) -> int:
 def main() -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--java-home", type=Path, default=None, help="Optional path to Java 17 JDK")
+    parser.add_argument("--class-filter", type=str, default=None, help="Substring filter on JUnit test class name")
     args = parser.parse_args()
-    return run_offline_java_tests(args.java_home)
+    return run_offline_java_tests(args.java_home, args.class_filter)
 
 
 if __name__ == "__main__":

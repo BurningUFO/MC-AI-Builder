@@ -4,6 +4,7 @@ from contextlib import suppress
 import json
 from time import monotonic, sleep
 
+from src.architect import construction_intel, obstacle_advisor
 from src.architect.observations import observation_image
 from src.architect.providers import (SKILL_CALLS, TASK_ACTIONS, InvalidOutput, ModelBudgetExhausted, ModelError,
                                      ModelRateLimited, ModelTimeout, parse_intent)
@@ -84,13 +85,123 @@ def decide(runtime, context, *, request=None, offer=None):
             bool(offer.get("can_observe")) and runtime.share_observations
             and callable(getattr(runtime.provider, "decide_with_view", None))
         )
+        if offer.get("groups"):
+            context["work"]["group_intelligence"] = construction_intel.score_planning_offer_groups(offer)
         if offer.get("task"):
             context["task"] = runtime.task_context(offer, offer["task"])
+        if str(offer.get("event") or "").startswith("failure:"):
+            plan_for_offer = None
+            if hasattr(runtime, "resolve_active_spec"):
+                with suppress(AttributeError, KeyError, TypeError):
+                    _, active_spec = runtime.resolve_active_spec(
+                        {"job": offer.get("task") if isinstance(offer.get("task"), dict) else {"job_id": offer.get("job_id")}}
+                    )
+                    if isinstance(active_spec, dict):
+                        plan_for_offer = active_spec.get("plan")
+            obs_advice = obstacle_advisor.advise_construction_obstacle(offer, plan=plan_for_offer)
+            if obs_advice.has_obstacle:
+                context["work"]["obstacle_advice"] = obs_advice.to_dict()
         send("thinking")
+
+    def try_reflex_continuation():
+        nonlocal applied
+        if not (
+            offer
+            and offer.get("brain")
+            and request is None
+            and str(offer.get("event") or "").startswith("action_completed")
+            and not str(offer.get("user_hint") or "").strip()
+            and isinstance(offer.get("supply"), dict)
+            and getattr(runtime, "reflex_continuation", True)
+        ):
+            return None
+        intel = (context.get("work") or {}).get("group_intelligence") or {}
+        ranked = intel.get("ranked_groups") or []
+        if not ranked:
+            return None
+
+        ready_group = next(
+            (g for g in ranked if float(g.get("in_hand_coverage", 0.0)) >= 1.0 - 1e-6),
+            None,
+        )
+        if ready_group is not None:
+            gid = ready_group["group"]
+            intent_cand = {"action": "execute_group", "group": gid}
+            with suppress(BridgeError, OSError, KeyError, ValueError):
+                res = send(
+                    "act",
+                    action="execute_group",
+                    group=gid,
+                    reason=f"延续子目标零折返执行现货工作组 {gid}（{ready_group['steps']} 步）",
+                )
+                if res.get("result") in {"accepted", "completed"}:
+                    applied = True
+                    runtime.remember_work(offer, intent_cand, res)
+                    runtime.trace.emit("brain_dispatch", action="execute_group", reflex=True, group=gid)
+                    return intent_cand
+
+        if offer.get("can_prepare") is False:
+            next_rec = next((g for g in ranked if g.get("group") == "next"), None)
+            if next_rec is not None:
+                intent_cand = {"action": "execute_group", "group": "next"}
+                with suppress(BridgeError, OSError, KeyError, ValueError):
+                    res = send(
+                        "act",
+                        action="execute_group",
+                        group="next",
+                        reason=f"供料已就绪，直接执行下一工作组 next（{next_rec['steps']} 步）",
+                    )
+                    if res.get("result") in {"accepted", "completed"}:
+                        applied = True
+                        runtime.remember_work(offer, intent_cand, res)
+                        runtime.trace.emit("brain_dispatch", action="execute_group", reflex=True, group="next")
+                        return intent_cand
+            return None
+
+        stocked_group = next(
+            (g for g in ranked if float(g.get("total_stock_coverage", 0.0)) >= 1.0 - 1e-6),
+            None,
+        )
+        if stocked_group is not None:
+            gid = stocked_group["group"]
+            next_rec = next((g for g in ranked if g.get("group") == "next"), None)
+            if gid != "next" and next_rec is not None and float(next_rec.get("total_stock_coverage", 0.0)) < 1.0 - 1e-6:
+                with suppress(BridgeError, OSError, KeyError, ValueError):
+                    res = send(
+                        "act",
+                        action="reorder_work",
+                        group=gid,
+                        reason=f"优先排入供料箱有现货的工作组 {gid}",
+                    )
+                    if res.get("result") in {"accepted", "completed"}:
+                        applied = True
+                        intent_cand = {"action": "reorder_work", "group": gid}
+                        runtime.remember_work(offer, intent_cand, res)
+                        runtime.trace.emit("brain_dispatch", action="reorder_work", reflex=True, group=gid)
+                        return intent_cand
+                return None
+            if offer.get("can_prepare") is not False:
+                with suppress(BridgeError, OSError, KeyError, ValueError):
+                    res = send(
+                        "act",
+                        action="prepare_materials",
+                        strategy="collect",
+                        reason=f"自动往返供料箱补齐 {gid} 所需库存物料",
+                    )
+                    if res.get("result") in {"accepted", "completed"}:
+                        applied = True
+                        intent_cand = {"action": "prepare_materials", "strategy": "collect"}
+                        runtime.remember_work(offer, intent_cand, res)
+                        runtime.trace.emit("brain_dispatch", action="prepare_materials", reflex=True, strategy="collect")
+                        return intent_cand
+        return None
 
     try:
         if offer:
             expose_work()
+            reflex_intent = try_reflex_continuation()
+            if reflex_intent is not None:
+                return reflex_intent
         for remaining in range(MAX_TURNS - 1, -1, -1):
             context["work"] = {**context.get("work", {}), "remaining_calls": remaining}
             brain = bool(offer and offer.get("brain") and request is None)
@@ -114,7 +225,7 @@ def decide(runtime, context, *, request=None, offer=None):
             action = intent["action"]
             if action not in SKILL_CALLS:
                 ending = runtime.clean(intent.get("message", ""))[:240]
-                if request is None and action not in {"chat", "clarify", "get_material_status"}:
+                if request is None and action not in {"chat", "clarify", "get_material_status", "pause_construction"}:
                     raise InvalidOutput("A background turn can use work skills and reply")
                 return intent
             if not remaining and not (brain and action in TASK_ACTIONS | {"choose_work"}):

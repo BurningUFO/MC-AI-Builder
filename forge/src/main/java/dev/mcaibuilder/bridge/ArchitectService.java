@@ -8,6 +8,7 @@ import com.google.gson.JsonParser;
 import dev.mcaibuilder.bridge.contracts.BuildPhase;
 import dev.mcaibuilder.bridge.contracts.ChatActionButton;
 import dev.mcaibuilder.bridge.contracts.ChatActionEnvelope;
+import dev.mcaibuilder.bridge.contracts.ChatActionKind;
 import dev.mcaibuilder.bridge.contracts.ContractWire;
 import dev.mcaibuilder.bridge.contracts.WorldDigest;
 import net.minecraft.core.BlockPos;
@@ -35,19 +36,32 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /** All methods run on the Minecraft server thread. The model runtime only polls and stages. */
 final class ArchitectService {
     private static final long REQUEST_LIFETIME = Duration.ofMinutes(3).toMillis();
     private static final long RUNTIME_HEARTBEAT = Duration.ofSeconds(6).toNanos();
-    private static final Set<String> APPROVALS = Set.of("批准", "可以", "建吧", "同意", "开工", "approve", "go ahead");
-    private static final Set<String> REJECTIONS = Set.of("拒绝", "先别建", "不批准", "取消", "取消方案", "reject", "cancel");
-    private static final Set<String> RELOCATIONS = Set.of("换个地方", "换个位置", "换个施工点", "move it");
+    private static final Set<String> APPROVALS = Logic.APPROVALS;
+    private static final Set<String> REJECTIONS = Logic.REJECTIONS;
+    private static final Set<String> RELOCATIONS = Logic.RELOCATIONS;
+    private static final Set<String> SILENT_PAUSE_REASONS = Logic.SILENT_PAUSE_REASONS;
+    private static final Set<String> SUPPLY_SHORTAGE_REASONS = Logic.SUPPLY_SHORTAGE_REASONS;
+
+    enum InFlightTurnKind {
+        APPROVAL_ATTEMPT,
+        SUPERSEDE_DESIGN,
+        CANCEL_IN_FLIGHT,
+        PROGRESS_CHECKIN,
+        READ_ONLY_QUERY,
+        ADDENDUM_OR_MUTATION
+    }
 
     private record Draft(JsonObject plan, UUID base, boolean surveyed, String visualGoal, boolean autonomous,
                          String terrainHash, String manifestHash) {
@@ -70,17 +84,34 @@ final class ArchitectService {
         final UUID id = UUID.randomUUID();
         long expires;
         final long started = BuildPerformance.clock();
+        final long createdMillis = System.currentTimeMillis();
         final JsonObject input;
         final UUID siteJob;
+        final boolean explicitTerrainMode;
+        final boolean readOnlySide;
+        boolean pausedJobForDesign;
+        boolean terrainSurveyed;
+        int checkCount;
         JsonObject stagedReport;
+        final List<String> pendingNotes = new ArrayList<>();
 
-        Request(JsonObject input, UUID siteJob) {
+        Request(JsonObject input, UUID siteJob, boolean explicitTerrainMode, boolean readOnlySide) {
             this.input = input;
             this.siteJob = siteJob;
+            this.explicitTerrainMode = explicitTerrainMode;
+            this.readOnlySide = readOnlySide;
             // A terrain design can involve several independently bounded model and Blender
             // calls. It stays pending until completed, replaced or rejected by the player.
-            expires = input.has("terrain_design") ? Long.MAX_VALUE : System.currentTimeMillis() + REQUEST_LIFETIME;
+            expires = (!readOnlySide && input.has("terrain_design"))
+                    ? Long.MAX_VALUE : System.currentTimeMillis() + REQUEST_LIFETIME;
             input.addProperty("request_id", id.toString());
+            if (readOnlySide) {
+                input.addProperty("read_only_side", true);
+            }
+        }
+
+        boolean expired(long now) {
+            return expires <= now;
         }
     }
 
@@ -91,10 +122,12 @@ final class ArchitectService {
         boolean reviewing;
         long reviewStarted;
         String notifiedProblem;
+        BlockPos warehouseCenter;
         Request request;
+        Request sideRequest;
     }
 
-    private record Pending(ServerPlayer player, Session session) {}
+    private record Pending(ServerPlayer player, Session session, Request request) {}
 
     private final ServerLevel level;
     private final BuildSite site;
@@ -111,6 +144,36 @@ final class ArchitectService {
         this.construction = construction;
         journal = new JobJournal(level, site, "mcaibuilder-architect.json");
         restore(journal.read());
+        restoreConstructionWarehouseCenters();
+    }
+
+    private void restoreConstructionWarehouseCenters() {
+        try {
+            JsonObject saved = new JobJournal(level, site).read();
+            if (saved == null) {
+                return;
+            }
+            if (saved.has("warehouse") && saved.get("warehouse").isJsonObject()) {
+                Warehouse.Source legacy = Warehouse.Source.read(saved.getAsJsonObject("warehouse"), site);
+                Session s = sessions.computeIfAbsent(legacy.owner(), ignored -> new Session());
+                if (s.warehouseCenter == null) {
+                    s.warehouseCenter = legacy.pos();
+                }
+            }
+            if (saved.has("warehouses") && saved.get("warehouses").isJsonArray()) {
+                for (JsonElement el : saved.getAsJsonArray("warehouses")) {
+                    if (el.isJsonObject()) {
+                        Warehouse.Source src = Warehouse.Source.read(el.getAsJsonObject(), site);
+                        Session s = sessions.computeIfAbsent(src.owner(), ignored -> new Session());
+                        if (s.warehouseCenter == null) {
+                            s.warehouseCenter = src.pos();
+                        }
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Optional cross-journal warehouse center hydration.
+        }
     }
 
     void receive(ServerPlayer player, String message) {
@@ -134,6 +197,8 @@ final class ArchitectService {
             case "supply" -> {
                 if (input.equals("supply revoke")) {
                     construction.revokeWarehouse(player);
+                    session.warehouseCenter = null;
+                    persist();
                     tell(player, "已停止从附近容器取料。");
                     return;
                 }
@@ -177,7 +242,8 @@ final class ArchitectService {
                     tell(player, "正在重新核对已保存的蓝图和现场。");
                     return;
                 }
-                boolean amend = session.active != null && session.active.equals(currentJob()) && construction.terrainJob();
+                boolean amend = (session.draft != null && session.draft.terrain())
+                        || (session.active != null && session.active.equals(currentJob()) && construction.terrainJob());
                 requestTerrain(player, session, parts[1].strip(), amend);
                 return;
             }
@@ -251,7 +317,8 @@ final class ArchitectService {
 
     static boolean isPublicReply(String message) {
         String reply = chatReply(message);
-        return APPROVALS.contains(reply) || REJECTIONS.contains(reply) || RELOCATIONS.contains(reply) || materialNotice(message);
+        return APPROVALS.contains(reply) || REJECTIONS.contains(reply) || RELOCATIONS.contains(reply)
+                || Logic.isInFlightCancel(message) || materialNotice(message);
     }
 
     boolean handlesPublicChat(ServerPlayer player, String message) {
@@ -259,19 +326,37 @@ final class ArchitectService {
             return false;
         }
         Session session = sessions.get(player.getUUID());
-        return session != null && (session.reviewing && (APPROVALS.contains(chatReply(message))
-                || REJECTIONS.contains(chatReply(message)) || RELOCATIONS.contains(chatReply(message))) || (session.draft != null || session.active != null)
-                && materialNotice(message));
+        if (session == null) {
+            return false;
+        }
+        String reply = chatReply(message);
+        boolean activeInFlight = hasActiveDesignRequest(session, System.currentTimeMillis());
+        if (activeInFlight && (APPROVALS.contains(reply) || REJECTIONS.contains(reply)
+                || Logic.isInFlightCancel(message))) {
+            return true;
+        }
+        return (session.reviewing && (APPROVALS.contains(reply)
+                || REJECTIONS.contains(reply) || RELOCATIONS.contains(reply)))
+                || (session.draft != null || session.active != null) && materialNotice(message);
     }
 
     private static String chatReply(String input) {
-        return input.strip().toLowerCase(java.util.Locale.ROOT).replaceFirst("[。.!！?？]+$", "").strip();
+        return Logic.chatReply(input);
     }
 
     private static boolean materialNotice(String input) {
         return chatReply(input).matches("(?is)^(?:材料(?:都)?(?:备齐|准备好|齐|到齐|补齐|放(?:在|到)?箱子里)(?:了)?"
                 + "|(?:我)?(?:把)?材料(?:都)?放(?:到|在)?(?:附近)?(?:箱子|木桶)里了"
                 + "|补好了|materials (?:are )?ready|materials (?:are )?in the chests)$");
+    }
+
+    static InFlightTurnKind classifyInFlightTurn(String message) {
+        return InFlightTurnKind.valueOf(Logic.classifyInFlightTurnName(message));
+    }
+
+    private boolean hasActiveDesignRequest(Session session, long now) {
+        Request r = session.request;
+        return r != null && !r.expired(now) && Objects.equals(r.siteJob, currentJob()) && !r.input.has("event");
     }
 
     private void request(ServerPlayer player, String message, boolean surveyed, boolean watch, boolean inspect,
@@ -289,14 +374,18 @@ final class ArchitectService {
         }
         Session session = sessions.computeIfAbsent(player.getUUID(), ignored -> new Session());
         String reply = chatReply(input);
-        boolean terrainPending = session.request != null && session.request.input.has("terrain_design");
-        if (terrainPending && (APPROVALS.contains(reply) || REJECTIONS.contains(reply))) {
-            if (REJECTIONS.contains(reply)) {
-                discardTerrainRequest(player, session);
-                return;
-            }
-            throw Wire.conflict("stale_approval", "正在审阅新方案。请等最终预览出来后再批准。");
+        long now = System.currentTimeMillis();
+
+        if (!surveyed && !watch && !inspect && materialNotice(input)) {
+            shareMaterials(player, session, player.blockPosition());
+            return;
         }
+
+        if (!surveyed && !watch && !inspect && hasActiveDesignRequest(session, now)) {
+            handleInFlightNaturalTurn(player, session, session.request, input, now);
+            return;
+        }
+
         if (!surveyed && !watch && !inspect && session.reviewing && session.draft != null
                 && (APPROVALS.contains(reply) || REJECTIONS.contains(reply))) {
             decide(player, session, session.draft.id(), APPROVALS.contains(reply), false);
@@ -307,14 +396,7 @@ final class ArchitectService {
             tell(player, "请看向新的工地，再告诉我你想在那里建什么。");
             return;
         }
-        if (!surveyed && !watch && !inspect && materialNotice(input)) {
-            shareMaterials(player, session, player.blockPosition());
-            return;
-        }
-        if (!surveyed && !watch && !inspect && session.draft != null && session.draft.terrain()) {
-            requestTerrain(player, session, input, true);
-            return;
-        }
+
         UUID job = currentJob();
         boolean owned = session.active != null && session.active.equals(job);
         if (inspect && (!owned || session.watch == null)) {
@@ -342,6 +424,151 @@ final class ArchitectService {
         tell(player, "收到，正在处理。");
     }
 
+    private void handleInFlightNaturalTurn(ServerPlayer player, Session session, Request activeReq,
+                                           String input, long now) {
+        InFlightTurnKind kind = classifyInFlightTurn(input);
+        switch (kind) {
+            case APPROVAL_ATTEMPT -> throw Wire.conflict(
+                    "stale_approval", "正在生成并审阅新方案，请等最终预览出来后再批准。"
+            );
+            case CANCEL_IN_FLIGHT -> cancelInFlightRequest(player, session, activeReq);
+            case PROGRESS_CHECKIN -> tell(player, composeInFlightStatusReply(ownedJob(session), activeReq, now));
+            case READ_ONLY_QUERY -> {
+                if (!runtimeOnline()) {
+                    tell(player, composeInFlightStatusReply(ownedJob(session), activeReq, now));
+                    return;
+                }
+                queueSideRequest(player, session, input);
+            }
+            case SUPERSEDE_DESIGN -> {
+                if (!runtimeOnline()) {
+                    tell(player, "Agent 未连接。这条需求没有进入模型队列，请查看启动器。");
+                    return;
+                }
+                String effectiveInput = input;
+                if (chatReply(input).equals("取消重做") && activeReq.input.has("message")) {
+                    String baseGoal = activeReq.input.get("message").getAsString();
+                    effectiveInput = activeReq.pendingNotes.isEmpty()
+                            ? baseGoal
+                            : baseGoal + "；补充修改：" + String.join("；", activeReq.pendingNotes);
+                    if (effectiveInput.length() > 600) {
+                        effectiveInput = effectiveInput.substring(0, 600);
+                    }
+                }
+                boolean carryPausedFlag = activeReq.pausedJobForDesign;
+                stopSurvey();
+                session.request = null;
+                if (session.active != null && session.active.equals(currentJob())) {
+                    construction.invalidatePlanning("new_player_request");
+                }
+                queue(player, session, effectiveInput, false, false, null);
+                session.request.pausedJobForDesign = carryPausedFlag;
+                tell(player, "已中止上一版生成，按新需求重新设计。");
+            }
+            case ADDENDUM_OR_MUTATION -> {
+                String snippet = input.length() > 48 ? input.substring(0, 48) + "…" : input;
+                if (activeReq.pendingNotes.size() < 4) {
+                    activeReq.pendingNotes.add(snippet);
+                }
+                long elapsedSec = Math.max(1L, (now - activeReq.createdMillis) / 1000L);
+                tell(player, "当前方案仍在" + describeInFlightStage(activeReq)
+                        + "（已用时 " + elapsedSec + " 秒），已先记下「" + snippet
+                        + "」；等预览出来后可直接在此基础上局部改图，或说「取消重做」立即重来。");
+            }
+        }
+    }
+
+    static String describeInFlightStage(Request activeReq) {
+        if (activeReq == null) {
+            return "处理中";
+        }
+        if (activeReq.stagedReport != null) {
+            return "打包最终预览与候选清单";
+        }
+        if (activeReq.checkCount > 0) {
+            return "进行第 " + activeReq.checkCount + " 轮场地结构核对与 Blender 视觉审阅";
+        }
+        if (activeReq.terrainSurveyed) {
+            return "根据场地高差生成蓝图并执行空间自检";
+        }
+        if (activeReq.input.has("terrain_design")) {
+            return "revise".equals(activeReq.input.get("terrain_design").getAsString())
+                    ? "读取既有结构准备局部改图" : "勘察地形高差与附近箱子库存";
+        }
+        if (activeReq.input.has("survey")) {
+            return "采集现场勘察观测";
+        }
+        if (activeReq.input.has("feedback")) {
+            return "复查施工现场画面";
+        }
+        return "生成建筑蓝图与场地自检";
+    }
+
+    static String composeInFlightStatusReply(JsonObject job, Request activeReq, long nowMillis) {
+        long elapsedSec = activeReq == null ? 0L : Math.max(1L, (nowMillis - activeReq.createdMillis) / 1000L);
+        String stage = describeInFlightStage(activeReq);
+        String jobNote = "";
+        if (job != null && job.has("processed") && job.has("total")) {
+            int ver = job.has("building_version") ? job.get("building_version").getAsInt() : 1;
+            int placed = job.has("placed") ? job.get("placed").getAsInt() : job.get("processed").getAsInt();
+            int targetCount = job.has("target_count") ? job.get("target_count").getAsInt() : job.get("total").getAsInt();
+            jobNote = "（在建 V" + ver + " 已落位 " + placed + "/" + targetCount + " 格）";
+        }
+        return "正在" + stage + jobNote + "，已进行 " + elapsedSec + " 秒；完成后会立即展示预览，如需中止可说「取消方案」。";
+    }
+
+    private void cancelInFlightRequest(ServerPlayer player, Session session, Request activeReq) {
+        boolean hadExplicitTerrain = activeReq.explicitTerrainMode || activeReq.stagedReport != null;
+        session.request = null;
+        stopSurvey();
+        if (hadExplicitTerrain && session.draft != null) {
+            discardRevision(session.draft);
+            session.draft = null;
+            session.reviewing = false;
+            GhostPreview.clear(player);
+        }
+        boolean resumedJob = restorePausedForDesignJob(player, session, activeReq);
+        persist();
+        tell(player, resumedJob ? "已取消这份设计，原施工任务已恢复。" : "已取消这份设计。");
+    }
+
+    private void pauseOwnedRunningJobForDesign(ServerPlayer player, Session session, Request request, boolean revise) {
+        if (!revise) {
+            return;
+        }
+        JsonObject job = ownedJob(session);
+        if (job != null && "running".equals(job.get("state").getAsString())) {
+            construction.control("pause", session.active, player.getUUID());
+            if (request != null) {
+                request.pausedJobForDesign = true;
+            }
+        }
+    }
+
+    private boolean restorePausedForDesignJob(ServerPlayer player, Session session, Request request) {
+        if (request == null || !request.pausedJobForDesign || session.draft != null || session.active == null) {
+            return false;
+        }
+        request.pausedJobForDesign = false;
+        JsonObject job = ownedJob(session);
+        if (job == null || !"paused".equals(job.get("state").getAsString())) {
+            return false;
+        }
+        String reason = job.has("reason") ? job.get("reason").getAsString() : "";
+        if (!reason.equals("paused_by_request") && !reason.equals("change_rejected")) {
+            return false;
+        }
+        try {
+            construction.control("resume", session.active, player.getUUID());
+            if (taskBrain && runtimeOnline() && construction.terrainJob()) {
+                construction.requestBrain("resumed");
+            }
+            return true;
+        } catch (Wire.Problem ignored) {
+            return false;
+        }
+    }
+
     private void requestTerrain(ServerPlayer player, Session session, String message, boolean revise) {
         if (!site.worldCopy()) {
             throw Wire.conflict("survey_requires_copy", "地形设计需要使用获准的世界副本。");
@@ -353,10 +580,14 @@ final class ArchitectService {
             tell(player, "Agent 未连接。请查看启动器。");
             return;
         }
+        boolean pausedForDesign = false;
         if (revise && session.draft == null) {
             JsonObject job = ownedJob(session);
             if (job != null && job.get("state").getAsString().equals("running")) {
                 construction.control("pause", session.active, player.getUUID());
+                pausedForDesign = true;
+            } else if (session.request != null && session.request.pausedJobForDesign) {
+                pausedForDesign = true;
             }
         }
         session.reviewing = false;
@@ -364,16 +595,19 @@ final class ArchitectService {
         persist();
         stopSurvey();
         queue(player, session, message, false, false, null, revise ? "revise" : "new");
+        session.request.pausedJobForDesign = pausedForDesign;
         tell(player, revise ? "正在按这份候选修改并重新检查。" : "正在勘察地形、设计并进行 Blender 审阅。");
     }
 
     private void discardTerrainRequest(ServerPlayer player, Session session) {
+        Request prev = session.request;
         if (session.draft != null) discardRevision(session.draft);
         session.draft = null;
         session.request = null;
         session.reviewing = false;
         stopSurvey();
         GhostPreview.clear(player);
+        restorePausedForDesignJob(player, session, prev);
         persist();
         tell(player, "已取消这份设计。");
     }
@@ -385,6 +619,17 @@ final class ArchitectService {
 
     private void queue(ServerPlayer player, Session session, String input,
                        boolean surveyed, boolean watch, String feedback, String terrainMode) {
+        JsonObject context = buildRequestContext(player, session, input, surveyed, watch, feedback, terrainMode);
+        session.request = new Request(context, currentJob(), terrainMode != null, false);
+    }
+
+    private void queueSideRequest(ServerPlayer player, Session session, String input) {
+        JsonObject context = buildRequestContext(player, session, input, false, false, null, null);
+        session.sideRequest = new Request(context, currentJob(), false, true);
+    }
+
+    private JsonObject buildRequestContext(ServerPlayer player, Session session, String input,
+                                           boolean surveyed, boolean watch, String feedback, String terrainMode) {
         JsonObject context = worldContext(player, surveyed || terrainMode != null);
         if (terrainMode != null) {
             context.addProperty("terrain_design", terrainMode);
@@ -402,12 +647,7 @@ final class ArchitectService {
             context.add("task", construction.taskContext());
         }
         if (session.draft != null) {
-            JsonObject draft = new JsonObject();
-            for (String field : new String[]{"plan_id", "building_id", "building_version", "model_sha256", "origin", "rotation"}) {
-                draft.add(field, session.draft.plan.get(field));
-            }
-            draft.addProperty("revision", session.draft.base != null);
-            context.add("draft", draft);
+            context.add("draft", serializeDraftContext(session.draft, session.reviewing));
         }
         if (surveyed) {
             context.addProperty("survey", true);
@@ -426,36 +666,27 @@ final class ArchitectService {
         if (digest != null) {
             context.add("world_digest", digest.toJson());
         }
-        session.request = new Request(context, currentJob());
+        return context;
     }
 
-    private static final List<String> FURNISHING_HINTS = List.of(
-            "bookshelf", "chair", "table", "bench", "stool", "desk", "shelf", "shelves", "counter",
-            "cupboard", "drawer", "cabinet", "couch", "sofa", "bed", "carpet", "rug", "banner",
-            "painting", "item_frame", "flower_pot", "potted_", "candle", "chandelier", "cushion",
-            "curtain", "trophy", "statue", "lectern", "enchanting_table", "jukebox", "note_block",
-            "bell", "armor_stand", "hanging_sign", "lantern", "torch"
-    );
-
-    private static boolean isDeferrableFurnishing(String itemId) {
-        if (itemId == null || itemId.isEmpty()) {
-            return false;
-        }
-        int colon = itemId.indexOf(':');
-        String path = (colon >= 0 ? itemId.substring(colon + 1) : itemId).toLowerCase(java.util.Locale.ROOT);
-        if (path.equals("glass") || path.equals("iron_bars") || path.equals("crafting_table")
-                || path.equals("furnace") || path.equals("barrel") || path.equals("chest")
-                || path.endsWith("_door") || path.endsWith("_trapdoor") || path.endsWith("_fence")
-                || path.endsWith("_wall") || path.endsWith("_gate") || path.endsWith("_stained_glass")
-                || path.endsWith("_pane") || path.endsWith("_bars")) {
-            return false;
-        }
-        for (String hint : FURNISHING_HINTS) {
-            if (path.contains(hint)) {
-                return true;
+    private static JsonObject serializeDraftContext(Draft draft, boolean reviewing) {
+        JsonObject out = new JsonObject();
+        for (String field : new String[]{"plan_id", "building_id", "building_version", "model_sha256", "origin", "rotation"}) {
+            if (draft.plan.has(field)) {
+                out.add(field, draft.plan.get(field));
             }
         }
-        return false;
+        out.addProperty("revision", draft.base != null);
+        out.addProperty("terrain", draft.terrain());
+        out.addProperty("reviewing", reviewing);
+        if (draft.plan.has("source_project") && !draft.plan.get("source_project").isJsonNull()) {
+            out.add("source_project", draft.plan.get("source_project"));
+        }
+        return out;
+    }
+
+    static boolean isDeferrableFurnishing(String itemId) {
+        return Logic.isDeferrableFurnishing(itemId);
     }
 
     private WorldDigest currentWorldDigest(ServerPlayer player, Session session) {
@@ -574,38 +805,70 @@ final class ArchitectService {
 
     private WorldDigest.InventoryDigest buildInventoryDigest(ServerPlayer player, Session session) {
         if (!site.survival()) {
-            return new WorldDigest.InventoryDigest(16, 0, true, Map.of(), Map.of(), List.of());
+            return new WorldDigest.InventoryDigest(
+                    16, 0, true, Map.of(), Map.of(), List.of(), "preset", false, true, null
+            );
         }
         JsonObject supply = supplyContext(session, player.getUUID());
         boolean approved = supply.has("warehouse_approved") && supply.get("warehouse_approved").getAsBoolean();
         int containers = supply.has("containers") ? Math.max(0, supply.get("containers").getAsInt()) : 0;
         Map<String, Integer> stocked = new TreeMap<>();
-        if (approved && supply.has("warehouse_items") && supply.get("warehouse_items").isJsonObject()) {
-            copySafeIntMap(supply.getAsJsonObject("warehouse_items"), stocked);
-        } else if (!approved) {
-            var previewStocks = Warehouse.scan(level, site, new Warehouse.Source(player.getUUID(), player.blockPosition()));
-            containers = previewStocks.size();
-            copySafeIntMap(Warehouse.jsonTotals(Warehouse.stocked(previewStocks)), stocked);
+        if (approved) {
+            if (supply.has("warehouse_items") && supply.get("warehouse_items").isJsonObject()) {
+                copySafeIntMap(supply.getAsJsonObject("warehouse_items"), stocked);
+            }
+            Map<String, Integer> missing = computeDigestMissing(supply, true, stocked);
+            List<String> deferrable = collectDeferrableShortages(missing);
+            List<Integer> centerList = resolveWarehouseCenter(session, supply);
+            return new WorldDigest.InventoryDigest(
+                    16, containers, true, stocked, missing, deferrable,
+                    "authorized_supply_and_site", true, true, centerList
+            );
         }
-        Map<String, Integer> missing = new TreeMap<>();
-        List<String> deferrable = new ArrayList<>();
-        if (supply.has("requirements") && supply.get("requirements").isJsonObject()) {
-            for (var entry : supply.getAsJsonObject("requirements").entrySet()) {
-                String itemId = entry.getKey();
-                if (!ContractWire.SAFE_TOKEN.matcher(itemId).matches() || !entry.getValue().isJsonObject()) {
-                    continue;
-                }
-                JsonObject row = entry.getValue().getAsJsonObject();
-                int miss = row.has("missing") ? row.get("missing").getAsInt() : 0;
-                if (miss > 0) {
-                    missing.put(itemId, miss);
-                    if (isDeferrableFurnishing(itemId)) {
-                        deferrable.add(itemId);
-                    }
-                }
+        BlockPos p = player.blockPosition();
+        var previewStocks = Warehouse.scan(level, site, new Warehouse.Source(player.getUUID(), p), false);
+        containers = previewStocks.size();
+        copySafeIntMap(Warehouse.jsonTotals(Warehouse.stocked(previewStocks)), stocked);
+        Map<String, Integer> missing = computeDigestMissing(supply, false, stocked);
+        List<String> deferrable = collectDeferrableShortages(missing);
+        return new WorldDigest.InventoryDigest(
+                16, containers, false, stocked, missing, deferrable,
+                "nearby_radius", false, true, List.of(p.getX(), p.getY(), p.getZ())
+        );
+    }
+
+    static boolean withinScanScopeCoords(int x, int y, int z, int cx, int cy, int cz,
+                                         int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                                         boolean includeSiteArea) {
+        return Logic.withinScanScopeCoords(x, y, z, cx, cy, cz, minX, minY, minZ, maxX, maxY, maxZ, includeSiteArea);
+    }
+
+    private static List<Integer> resolveWarehouseCenter(Session session, JsonObject supply) {
+        if (supply != null && supply.has("scan_center") && supply.get("scan_center").isJsonArray()) {
+            JsonArray arr = supply.getAsJsonArray("scan_center");
+            if (arr.size() == 3) {
+                return List.of(arr.get(0).getAsInt(), arr.get(1).getAsInt(), arr.get(2).getAsInt());
             }
         }
-        return new WorldDigest.InventoryDigest(16, containers, approved, stocked, missing, deferrable);
+        if (session != null && session.warehouseCenter != null) {
+            BlockPos c = session.warehouseCenter;
+            return List.of(c.getX(), c.getY(), c.getZ());
+        }
+        return null;
+    }
+
+    static Map<String, Integer> computeDigestMissing(JsonObject supply, boolean approved, Map<String, Integer> stocked) {
+        return Logic.computeDigestMissing(supply, approved, stocked);
+    }
+
+    private static List<String> collectDeferrableShortages(Map<String, Integer> missing) {
+        List<String> deferrable = new ArrayList<>();
+        for (String itemId : missing.keySet()) {
+            if (isDeferrableFurnishing(itemId)) {
+                deferrable.add(itemId);
+            }
+        }
+        return deferrable;
     }
 
     private static void copySafeIntMap(JsonObject source, Map<String, Integer> target) {
@@ -633,6 +896,7 @@ final class ArchitectService {
             }
             JsonObject job = ownedJob(session);
             if (job != null && session.active != null && session.active.equals(target)) {
+                session.notifiedProblem = null;
                 construction.skipShortageFurnishings(player.getUUID());
                 if (construction.offerPlanning(session.active)) {
                     construction.planningHint("后置紧缺软装，优先完成已备齐的主体与封顶结构", taskBrain && runtimeOnline());
@@ -698,8 +962,7 @@ final class ArchitectService {
         JsonObject job = ownedJob(session);
         if (job != null) {
             String reason = job.has("reason") ? job.get("reason").getAsString() : "";
-            if (Set.of("awaiting_materials", "warehouse_unreachable", "scaffold_material",
-                "workstation_unreachable", "workshop_inventory").contains(reason)) {
+            if (SUPPLY_SHORTAGE_REASONS.contains(reason)) {
                 return "SUPPLY_CHECK";
             }
             String state = job.get("state").getAsString();
@@ -715,10 +978,14 @@ final class ArchitectService {
 
     private void shareMaterials(ServerPlayer player, Session session, BlockPos center) {
         construction.authorizeWarehouse(player, center);
+        session.warehouseCenter = center.immutable();
         JsonObject job = ownedJob(session);
-        if (job != null && job.has("reason")) {
-            session.notifiedProblem = session.active + "/" + job.get("reason").getAsString();
+        if (job != null && "paused".equals(job.get("state").getAsString()) && job.has("reason")) {
+            session.notifiedProblem = currentBlockerProblemKey(session, job);
+        } else {
+            session.notifiedProblem = null;
         }
+        persist();
         reportMaterials(player, session);
     }
 
@@ -730,9 +997,15 @@ final class ArchitectService {
             queue(player, session, "请根据附近库存告诉我还缺什么材料。", false, false, null);
             session.request.input.addProperty("event", "supply_update");
             session.request.input.addProperty("phase", "SUPPLY_CHECK");
-            tell(player, "我来看看附近的材料。");
         } else {
-            tell(player, Warehouse.shortages(stock));
+            JsonObject job = ownedJob(session);
+            JsonObject task = job != null ? construction.taskContext() : null;
+            String reason = job != null && job.has("reason") ? job.get("reason").getAsString() : "awaiting_materials";
+            tell(player, formatSupplyFallbackMessage(job, task, stock, reason));
+            List<ChatActionButton> buttons = fallbackSupplyButtons(session.active, stock);
+            if (!buttons.isEmpty()) {
+                renderActionButtons(player, buttons);
+            }
         }
     }
 
@@ -767,26 +1040,37 @@ final class ArchitectService {
         UUID active = currentJob();
         for (var entry : sessions.entrySet()) {
             Session session = entry.getValue();
-            Request request = session.request;
-            if (request == null) {
-                continue;
-            }
             ServerPlayer player = level.getServer().getPlayerList().getPlayer(entry.getKey());
-            if (request.expires <= now) {
-                session.request = null;
-                if (permitted(player)) {
-                    tell(player, "这一条处理已超时，请再试一次。");
+            Request request = session.request;
+            if (request != null) {
+                if (request.expired(now)) {
+                    restorePausedForDesignJob(player, session, request);
+                    session.request = null;
+                    if (permitted(player)) {
+                        tell(player, "这一条处理已超时，请再试一次。");
+                    }
+                } else if (!Objects.equals(request.siteJob, active)) {
+                    session.request = null;
+                    if (permitted(player)) {
+                        tell(player, "当前施工已切换，请对当前版本重新提出需求。");
+                    }
+                } else if (permitted(player)) {
+                    if (request.started != 0) {
+                        request.input.addProperty("bridge_queue_ms", (System.nanoTime() - request.started) / 1_000_000.0);
+                    }
+                    requests.add(request.input);
                 }
-            } else if (!Objects.equals(request.siteJob, active)) {
-                session.request = null;
-                if (permitted(player)) {
-                    tell(player, "当前施工已切换，请对当前版本重新提出需求。");
+            }
+            Request side = session.sideRequest;
+            if (side != null) {
+                if (side.expired(now) || !Objects.equals(side.siteJob, active)) {
+                    session.sideRequest = null;
+                } else if (permitted(player)) {
+                    if (side.started != 0) {
+                        side.input.addProperty("bridge_queue_ms", (System.nanoTime() - side.started) / 1_000_000.0);
+                    }
+                    requests.add(side.input);
                 }
-            } else if (permitted(player)) {
-                if (request.started != 0) {
-                    request.input.addProperty("bridge_queue_ms", (System.nanoTime() - request.started) / 1_000_000.0);
-                }
-                requests.add(request.input);
             }
         }
         JsonObject result = new JsonObject();
@@ -809,8 +1093,14 @@ final class ArchitectService {
             if (pending.session.reviewing && !Set.of("inspect", "finish").contains(operation)) {
                 throw Wire.conflict("change_pending", "请先处理待审阅方案。");
             }
+            if (pending.request.readOnlySide && !Set.of("claim", "inspect", "thinking", "finish").contains(operation)) {
+                throw Wire.conflict("read_only_request", "旁路咨询不能修改当前施工计划。");
+            }
             JsonObject result = construction.planning(operation, pending.player, body, observations);
             maybeRenderPlanningButtons(pending.player, operation, body);
+            if (operation.equals("finish")) {
+                recordHandledStallFromPlanning(pending.session);
+            }
             return result;
         }
         if (writable && runtimeOnline() && job != null) {
@@ -826,6 +1116,9 @@ final class ArchitectService {
                 if (permitted(player)) {
                     JsonObject result = construction.planning(operation, player, body, observations);
                     maybeRenderPlanningButtons(player, operation, body);
+                    if (operation.equals("finish")) {
+                        recordHandledStallFromPlanning(session);
+                    }
                     return result;
                 }
             }
@@ -834,6 +1127,13 @@ final class ArchitectService {
             return new JsonObject();
         }
         throw Wire.conflict("stale_planning", "施工、玩家授权或连接状态已改变。");
+    }
+
+    private void recordHandledStallFromPlanning(Session session) {
+        JsonObject latestJob = ownedJob(session);
+        if (latestJob != null && "paused".equals(latestJob.get("state").getAsString()) && latestJob.has("reason")) {
+            session.notifiedProblem = currentBlockerProblemKey(session, latestJob);
+        }
     }
 
     private static void maybeRenderPlanningButtons(ServerPlayer player, String operation, JsonObject body) {
@@ -860,21 +1160,26 @@ final class ArchitectService {
 
     JsonObject survey(JsonObject body, NpcObservations observations) {
         Pending pending = requireRequest(body);
-        Request request = pending.session.request;
+        Request request = pending.request;
+        if (request.readOnlySide) {
+            throw Wire.conflict("read_only_request", "当前正在生成主方案，旁路咨询仅支持只读答复。");
+        }
         String action = body.has("action") ? body.get("action").getAsString() : null;
-        if ("terrain_map".equals(action) && site.worldCopy() && request.stagedReport == null) {
+        if ("terrain_map".equals(action)) {
+            if (!site.worldCopy()) {
+                throw Wire.conflict("survey_requires_copy", "地形设计需要使用获准的世界副本。");
+            }
+            if (request.stagedReport != null) {
+                throw Wire.conflict("request_already_staged", "本条需求已有已审阅的最终候选。");
+            }
             if (!request.input.has("terrain_design")) {
                 boolean revise = (pending.session.draft != null && pending.session.draft.terrain())
-                        || (pending.session.active != null && pending.session.active.equals(currentJob()) && construction.terrainJob());
-                if (revise && pending.session.draft == null) {
-                    JsonObject runningJob = ownedJob(pending.session);
-                    if (runningJob != null && "running".equals(runningJob.get("state").getAsString())) {
-                        construction.control("pause", pending.session.active, pending.player.getUUID());
-                    }
-                }
+                        || (ownedJob(pending.session) != null && construction.terrainJob());
+                pauseOwnedRunningJobForDesign(pending.player, pending.session, request, revise);
                 request.input.addProperty("terrain_design", revise ? "revise" : "new");
                 request.expires = Long.MAX_VALUE;
             }
+            request.terrainSurveyed = true;
             return construction.surveyTerrain();
         }
         boolean terrain = request.input.has("terrain_design");
@@ -941,60 +1246,117 @@ final class ArchitectService {
             return;
         }
         String reason = job.get("reason").getAsString();
-        int cursor = job.has("processed") ? job.get("processed").getAsInt() : 0;
-        String notice = session.active + "/" + cursor + "/" + blockerCategory(reason);
-        if (notice.equals(session.notifiedProblem)
-                || Set.of("paused_by_request", "visual_checkpoint", "change_pending", "change_rejected",
-                        "restart_verification", "server_stopping").contains(reason)) {
+        if (SILENT_PAUSE_REASONS.contains(reason)) {
             return;
         }
-        if (Set.of("awaiting_materials", "warehouse_unreachable", "scaffold_material",
-                "workstation_unreachable", "workshop_inventory").contains(reason)) {
-            if (session.request != null) {
-                return;
+        JsonObject task = construction.taskContext();
+        String category = blockerCategory(job, task);
+        String notice = blockerProblemKey(session.active, job, task);
+        if (notice.equals(session.notifiedProblem)) {
+            return;
+        }
+        if ("supply_shortage".equals(category)) {
+            if (site.survival() && runtimeOnline() && session.request == null) {
+                reportMaterials(player, session);
+            } else {
+                JsonObject stock = site.survival() ? supplyContext(session, player.getUUID()) : null;
+                tell(player, formatSupplyFallbackMessage(job, task, stock, reason));
+                List<ChatActionButton> buttons = fallbackBlockerButtons(session.active, category, hasDeferrableShortage(stock));
+                if (!buttons.isEmpty()) {
+                    renderActionButtons(player, buttons);
+                }
             }
-            reportMaterials(player, session);
         } else {
-            tell(player, switch (reason) {
-                case "protected_facility", "protected_area", "outside_effect", "outside_worksite", "hazardous_terrain" ->
-                        "这个位置可能影响保护的设施或区域边界。我先停一下，你可以调整方案后再继续。";
-                case "site_not_loaded", "checkpoint_npc_unavailable" ->
-                        "工地有些位置还没加载。回到工地后跟我说继续就好。";
-                default -> "我需要你看看当前施工位置，再决定是继续还是调整方案。";
-            });
+            tell(player, formatBlockerFallbackMessage(job, task, reason, category));
+            List<ChatActionButton> buttons = fallbackBlockerButtons(session.active, category, false);
+            if (!buttons.isEmpty()) {
+                renderActionButtons(player, buttons);
+            }
         }
         session.notifiedProblem = notice;
     }
 
-    private static String blockerCategory(String reason) {
-        if (reason == null) {
-            return "unknown";
+    private String currentBlockerProblemKey(Session session, JsonObject job) {
+        JsonObject task = job != null ? construction.taskContext() : null;
+        return blockerProblemKey(session.active, job, task);
+    }
+
+    static String blockerProblemKey(UUID activeId, JsonObject job) {
+        return Logic.blockerProblemKey(activeId, job, null);
+    }
+
+    static String blockerProblemKey(UUID activeId, JsonObject job, JsonObject task) {
+        return Logic.blockerProblemKey(activeId, job, task);
+    }
+
+    static String stepAnchor(JsonObject job, JsonObject task) {
+        return Logic.stepAnchor(job, task);
+    }
+
+    static String blockerCategory(String reason) {
+        return Logic.blockerCategory(reason);
+    }
+
+    static String blockerCategory(JsonObject job, JsonObject task) {
+        return Logic.blockerCategory(job, task);
+    }
+
+    static String formatBlockerFallbackMessage(JsonObject job, JsonObject task, String reason, String category) {
+        return Logic.formatBlockerFallbackMessage(job, task, reason, category);
+    }
+
+    static String formatSupplyFallbackMessage(JsonObject job, JsonObject task, JsonObject stock, String reason) {
+        String prefix = Logic.formatJobProgressPrefix(job, task);
+        String shortages = stock != null && stock.has("requirements") ? Warehouse.shortages(stock) : "";
+        boolean hasShortage = !shortages.isEmpty() && !shortages.equals("附近材料够用。");
+        return switch (reason == null ? "" : reason) {
+            case "warehouse_unreachable" -> prefix + "通往供料箱的路线受阻。"
+                    + (hasShortage ? shortages : "请清理供料箱周边通道或将材料移至近处箱子后重扫。");
+            case "workstation_unreachable", "workshop_inventory" -> prefix + "附近合成/烧炼工位暂不可达或背包已满。"
+                    + (hasShortage ? shortages : "请留出工位周边站位空间后继续。");
+            case "out_of_tool" -> prefix + (hasShortage ? shortages : "当前拆改或清障工序缺少可用工具，补充工具入箱后即可继续。");
+            case "scaffold_material" -> prefix + (hasShortage ? shortages : "高处施工缺少临时脚手架泥土，补入供料箱后即可继续。");
+            case "material_preparation_timeout" -> prefix + "备料超时暂停。" + (hasShortage ? shortages : "请检查供料箱库存后点击继续。");
+            default -> prefix + (hasShortage ? shortages : "当前工序材料已就绪或无需额外补料。");
+        };
+    }
+
+    private static boolean hasDeferrableShortage(JsonObject stock) {
+        return Logic.hasDeferrableShortage(stock);
+    }
+
+    private static List<ChatActionButton> fallbackSupplyButtons(UUID activeId, JsonObject stock) {
+        if (stock == null || !stock.has("requirements") || !Warehouse.missing(stock)) {
+            return List.of();
         }
-        if (reason.startsWith("scaffold_")) {
-            return "scaffold_blocker";
+        List<ChatActionButton> buttons = new ArrayList<>();
+        String target = activeId == null ? null : activeId.toString();
+        if (hasDeferrableShortage(stock) && target != null) {
+            buttons.add(new ChatActionButton(
+                    ChatActionKind.SKIP_SHORTAGE_FURNISHING, "跳过缺料软装继续", target,
+                    Map.of(), "primary", "先推进主体与封顶，缺料软装后置"
+            ));
         }
-        if (Set.of("awaiting_materials", "warehouse_unreachable", "out_of_material", "out_of_tool",
-                "workstation_unreachable", "workshop_inventory").contains(reason)) {
-            return "supply_shortage";
-        }
-        if (Set.of("protected_facility", "protected_area", "outside_effect", "outside_worksite", "hazardous_terrain").contains(reason)) {
-            return "site_protection";
-        }
-        if (Set.of("no_reachable_placement_stance", "no_reachable_break_stance", "placement_stalled",
-                "navigation_timeout", "planning_blocked", "waiting_for_space").contains(reason)) {
-            return "reach_or_stance";
-        }
-        return reason;
+        buttons.add(new ChatActionButton(
+                ChatActionKind.RESCAN_SUPPLY, "补料后重扫箱子", null,
+                Map.of(), buttons.isEmpty() ? "primary" : "secondary", "补齐材料后重新盘点供料箱"
+        ));
+        return buttons;
+    }
+
+    static List<ChatActionButton> fallbackBlockerButtons(UUID activeId, String category, boolean deferrableShortage) {
+        return Logic.fallbackBlockerButtons(activeId, category, deferrableShortage);
     }
 
     private void tickSurvey(NpcObservations observations) {
         if (survey == null) {
             return;
         }
+        long now = System.currentTimeMillis();
         for (var entry : sessions.entrySet()) {
             Request request = entry.getValue().request;
             if (request != null && survey.matches(request.id, entry.getKey()) && request.stagedReport == null
-                    && request.expires > System.currentTimeMillis() && Objects.equals(request.siteJob, currentJob())) {
+                    && !request.expired(now) && Objects.equals(request.siteJob, currentJob())) {
                 ServerPlayer player = level.getServer().getPlayerList().getPlayer(entry.getKey());
                 if (permitted(player) && runtimeOnline()) {
                     survey.tick(player, observations);
@@ -1024,40 +1386,50 @@ final class ArchitectService {
     JsonObject stage(JsonObject body, NpcObservations observations) {
         Pending pending = requireRequest(body);
         Session session = pending.session;
-        Request request = session.request;
+        Request request = pending.request;
         String mode = Wire.string(body.get("mode"), "mode");
-        boolean terrainPayload = request.input.has("terrain_design")
-                || mode.equals("check")
-                || body.has("design_review")
-                || (body.has("plan") && body.get("plan").isJsonObject() && body.getAsJsonObject("plan").has("terrain"));
-        if (terrainPayload && site.worldCopy()) {
-            if (!request.input.has("terrain_design")) {
-                String inferred = mode.equals("revise")
-                        || (session.draft != null && session.draft.terrain())
-                        || (session.active != null && session.active.equals(currentJob()) && construction.terrainJob())
-                        ? "revise" : "new";
-                if (inferred.equals("revise") && session.draft == null) {
-                    JsonObject runningJob = ownedJob(session);
-                    if (runningJob != null && "running".equals(runningJob.get("state").getAsString())) {
-                        construction.control("pause", session.active, pending.player.getUUID());
-                    }
-                }
-                request.input.addProperty("terrain_design", inferred);
-                request.expires = Long.MAX_VALUE;
-            }
-            return stageTerrain(body, pending, mode);
+        if (request.readOnlySide && !mode.equals("review")) {
+            throw Wire.conflict("read_only_request", "当前正在生成主方案，请等预览完成后再提交修改。");
         }
         if (request.input.has("feedback") && (!mode.equals("revise")
                 || request.input.get("feedback").getAsString().equals("final"))) {
             throw Wire.conflict("visual_revision_only", "施工观测只能提出当前版本的修改。");
         }
         if (mode.equals("review")) {
-            if (session.draft == null || session.draft.terrain()) {
+            if (session.draft == null || (session.draft.terrain() && session.draft.terrainHash == null)) {
                 throw Wire.conflict("no_draft", "没有待审阅的设计。");
             }
+            if (session.draft.terrain() && !site.worldCopy()) {
+                throw Wire.conflict("terrain_review_required", "地形蓝图需要使用已完成 Blender 自检的候选流程。");
+            }
             JsonObject report = inspect(session.draft, true, pending.player.getUUID());
+            if (session.draft.terrain()
+                    && (!Objects.equals(session.draft.terrainHash, report.get("terrain_sha256").getAsString())
+                            || !Objects.equals(session.draft.manifestHash, previewManifest(session.draft.id())))) {
+                throw Wire.conflict("terrain_review_stale", "现场或最终蓝图已变化，请重新生成预览并核对。");
+            }
             request.stagedReport = report;
             return report;
+        }
+        JsonObject planObj = body.has("plan") && body.get("plan").isJsonObject() ? body.getAsJsonObject("plan") : null;
+        boolean terrainPayload = request.input.has("terrain_design")
+                || mode.equals("check")
+                || body.has("design_review")
+                || (planObj != null && planObj.has("terrain"));
+        if (terrainPayload) {
+            if (!site.worldCopy()) {
+                throw Wire.conflict("terrain_review_required", "地形蓝图需要使用已完成 Blender 自检的候选流程。");
+            }
+            if (!request.input.has("terrain_design")) {
+                String inferred = mode.equals("revise")
+                        || (session.draft != null && session.draft.terrain())
+                        || (ownedJob(session) != null && construction.terrainJob())
+                        ? "revise" : "new";
+                pauseOwnedRunningJobForDesign(pending.player, session, request, inferred.equals("revise"));
+                request.input.addProperty("terrain_design", inferred);
+                request.expires = Long.MAX_VALUE;
+            }
+            return stageTerrain(body, pending, mode);
         }
         if (!mode.equals("new") && !mode.equals("revise")) {
             throw Wire.invalid("Only new, revise and review may stage a design");
@@ -1067,7 +1439,7 @@ final class ArchitectService {
             throw Wire.conflict("terrain_review_required", "地形蓝图需要使用已完成 Blender 自检的候选流程。");
         }
         if (request.stagedReport != null) {
-            if (!session.draft.plan.equals(plan)) {
+            if (session.draft == null || !session.draft.plan.equals(plan)) {
                 throw Wire.conflict("request_already_staged", "本条需求已有候选。");
             }
             return request.stagedReport;
@@ -1130,15 +1502,31 @@ final class ArchitectService {
 
     private JsonObject stageTerrain(JsonObject body, Pending pending, String mode) {
         Session session = pending.session;
-        Request request = session.request;
-        boolean check = mode.equals("check");
-        String operation = request.input.get("terrain_design").getAsString();
-        if (!check && !mode.equals(operation)) {
+        Request request = pending.request;
+        if (!Set.of("check", "new", "revise").contains(mode)) {
             throw Wire.invalid("Terrain candidate operation does not match the player request");
         }
+        boolean check = mode.equals("check");
         JsonObject plan = Wire.object(body.get("plan"), "plan");
         if (!plan.has("terrain")) {
             throw Wire.invalid("A terrain candidate needs explicit terrain data");
+        }
+        String operation = request.input.get("terrain_design").getAsString();
+        if (request.explicitTerrainMode) {
+            if (!check && !mode.equals(operation)) {
+                throw Wire.invalid("Terrain candidate operation does not match the player request");
+            }
+        } else {
+            if (check && "revise".equals(operation) && session.draft != null && session.draft.base == null
+                    && ownedJob(session) == null && plan.has("building_id")
+                    && !session.draft.plan.get("building_id").equals(plan.get("building_id"))) {
+                operation = "new";
+                request.input.addProperty("terrain_design", "new");
+            } else if (!check && !mode.equals(operation)) {
+                operation = mode;
+                request.input.addProperty("terrain_design", mode);
+                pauseOwnedRunningJobForDesign(pending.player, session, request, "revise".equals(mode));
+            }
         }
         if (request.stagedReport != null) {
             if (!check && session.draft != null && session.draft.plan.equals(plan)) {
@@ -1172,7 +1560,10 @@ final class ArchitectService {
         UUID owner = pending.player.getUUID();
         JsonObject report = base == null ? construction.inspectInitial(plan, owner, true, autonomous)
                 : construction.inspectTerrainRevision(base, plan, owner);
-        if (check) return report;
+        if (check) {
+            request.checkCount++;
+            return report;
+        }
         JsonObject proof = Wire.object(body.get("design_review"), "design_review");
         String terrainHash = report.get("terrain_sha256").getAsString();
         String manifestHash = Wire.string(proof.get("manifest_sha256"), "design_review.manifest_sha256");
@@ -1184,6 +1575,7 @@ final class ArchitectService {
             throw Wire.conflict("terrain_review_stale", "现场或最终蓝图已变化，请重新生成预览并核对。");
         }
         if (session.draft != null) discardRevision(session.draft);
+        GhostPreview.clear(pending.player);
         if (base != null) report = construction.propose(base, plan, owner);
         session.draft = new Draft(plan.deepCopy(), base, true, null, autonomous, terrainHash, manifestHash);
         session.reviewing = false;
@@ -1195,6 +1587,9 @@ final class ArchitectService {
 
     JsonObject pauseRequest(JsonObject body) {
         Pending pending = requireRequest(body);
+        if (pending.request.readOnlySide) {
+            throw Wire.conflict("read_only_request", "请使用暂停命令或等待主方案生成完成。");
+        }
         JsonObject job = ownedJob(pending.session);
         if (job == null) {
             throw Wire.conflict("no_job", "当前没有你的施工任务。");
@@ -1211,6 +1606,7 @@ final class ArchitectService {
     JsonObject answer(JsonObject body, NpcObservations observations) {
         Pending pending = requireRequest(body);
         Session session = pending.session;
+        Request request = pending.request;
         ServerPlayer player = pending.player;
         ChatActionEnvelope envelope = null;
         if (body.has("envelope") && !body.get("envelope").isJsonNull()) {
@@ -1259,8 +1655,8 @@ final class ArchitectService {
             customButtons.addAll(envelope.buttons());
         }
         if (body.has("visual_answer")) {
-            Request request = session.request;
-            if (!request.input.has("feedback") || survey == null || !survey.matches(request.id, player.getUUID())) {
+            if (request.readOnlySide || !request.input.has("feedback")
+                    || survey == null || !survey.matches(request.id, player.getUUID())) {
                 throw Wire.conflict("survey_frame_stale", "本次视觉回复需要新鲜的配对观测。");
             }
             survey.requireFresh(observations, this);
@@ -1269,10 +1665,11 @@ final class ArchitectService {
                 message = "完工复查。" + (passed ? "Forge 逐格核验已通过。 " : "Forge 未确认逐格一致。 ") + message;
             }
         }
-        if (body.has("review") && body.get("review").getAsBoolean()) {
-            if (session.request.stagedReport == null || session.draft == null
-                    || !session.draft.id().equals(BuildPlan.id(session.request.stagedReport.getAsJsonObject("new_version"), "plan_id"))
-                    || session.draft.terrain() && (!session.request.input.has("terrain_design") || session.draft.terrainHash == null)) {
+        boolean isReview = body.has("review") && body.get("review").getAsBoolean();
+        if (isReview) {
+            if (request.stagedReport == null || session.draft == null
+                    || !session.draft.id().equals(BuildPlan.id(request.stagedReport.getAsJsonObject("new_version"), "plan_id"))
+                    || session.draft.terrain() && (session.draft.terrainHash == null || session.draft.manifestHash == null)) {
                 throw Wire.conflict("no_draft", "这条请求没有已暂存的设计。");
             }
             session.reviewing = true;
@@ -1282,7 +1679,7 @@ final class ArchitectService {
             for (String line : materialLines) {
                 tell(player, line);
             }
-            if (session.draft.autonomous && session.request.input.has("worksite")) {
+            if (session.draft.autonomous && request.input.has("worksite")) {
                 stopSurvey();
                 try {
                     decide(player, session, session.draft.id(), true, true);
@@ -1291,13 +1688,17 @@ final class ArchitectService {
                     tell(player, problem.getMessage());
                 }
             }
-            GhostPreview.show(player, session.request.stagedReport);
+            GhostPreview.show(player, request.stagedReport);
             if (!customButtons.isEmpty()) {
                 renderActionButtons(player, customButtons);
             } else {
                 UUID id = session.draft.id();
                 tell(player, Component.literal("回复「建吧」或 ")
                         .append(button("批准", "approve " + id)).append("  ").append(button("拒绝", "reject " + id)));
+            }
+            if (!request.pendingNotes.isEmpty()) {
+                tell(player, "刚才记下了你的补充想法：「" + String.join("；", request.pendingNotes)
+                        + "」；如需继续调整可直接告诉我。");
             }
         } else {
             tell(player, message);
@@ -1310,13 +1711,23 @@ final class ArchitectService {
                     tell(player, button(control.equals("resume") ? "继续当前施工" : "取消当前施工",
                             control + " " + session.active));
                 }
+            } else if (!request.readOnlySide) {
+                restorePausedForDesignJob(player, session, request);
             }
             if (!customButtons.isEmpty()) {
                 renderActionButtons(player, customButtons);
             }
         }
-        session.request = null;
+        clearCompletedRequest(session, request);
         return ok();
+    }
+
+    private static void clearCompletedRequest(Session session, Request completed) {
+        if (session.sideRequest != null && session.sideRequest.id.equals(completed.id)) {
+            session.sideRequest = null;
+        } else if (session.request != null && session.request.id.equals(completed.id)) {
+            session.request = null;
+        }
     }
 
     private static void renderActionButtons(ServerPlayer player, List<ChatActionButton> buttons) {
@@ -1445,6 +1856,7 @@ final class ArchitectService {
             throw Wire.conflict("stale_approval", "请先审阅当前方案，再回复「建吧」或点击批准。");
         }
         Draft draft = session.draft;
+        Request prevRequest = session.request;
         if (approve) {
             JsonObject live = inspect(draft, false, player.getUUID());
             if (draft.terrain() && (!Objects.equals(draft.terrainHash, live.get("terrain_sha256").getAsString())
@@ -1478,6 +1890,9 @@ final class ArchitectService {
         session.reviewing = false;
         session.draft = null;
         session.request = null;
+        if (!approve) {
+            restorePausedForDesignJob(player, session, prevRequest);
+        }
         persist();
         ForgeBridge.LOGGER.info("architect_decision player={} candidate={} approved={}", player.getUUID(), draft.id(), approve);
         if (delegated) {
@@ -1497,8 +1912,12 @@ final class ArchitectService {
             throw Wire.conflict("change_pending", "请先批准或拒绝待审阅设计。");
         }
         stopSurvey();
+        if (action.equals("resume")) {
+            session.notifiedProblem = null;
+        }
         construction.control(action, id, player.getUUID());
         session.request = null;
+        session.sideRequest = null;
         if (action.equals("resume") && taskBrain && runtimeOnline() && construction.terrainJob()) {
             construction.requestBrain("resumed");
         }
@@ -1506,6 +1925,7 @@ final class ArchitectService {
             GhostPreview.clear(player);
             session.draft = null;
             session.reviewing = false;
+            session.notifiedProblem = null;
             persist();
         }
         tell(player, switch (action) {
@@ -1543,18 +1963,24 @@ final class ArchitectService {
 
     private Pending requireRequest(JsonObject body) {
         UUID id = BuildPlan.id(body, "request_id");
+        long now = System.currentTimeMillis();
         for (var entry : sessions.entrySet()) {
             Session session = entry.getValue();
-            Request request = session.request;
-            if (request == null || !id.equals(request.id) || request.expires <= System.currentTimeMillis()) {
+            Request matched = null;
+            if (session.request != null && id.equals(session.request.id) && !session.request.expired(now)) {
+                matched = session.request;
+            } else if (session.sideRequest != null && id.equals(session.sideRequest.id) && !session.sideRequest.expired(now)) {
+                matched = session.sideRequest;
+            }
+            if (matched == null) {
                 continue;
             }
             ServerPlayer player = level.getServer().getPlayerList().getPlayer(entry.getKey());
             requirePlayer(player);
-            if (!Objects.equals(request.siteJob, currentJob())) {
+            if (!Objects.equals(matched.siteJob, currentJob())) {
                 throw Wire.conflict("architect_job_scope", "施工任务已变化，请重新提出需求。");
             }
-            return new Pending(player, session);
+            return new Pending(player, session, matched);
         }
         throw Wire.conflict("stale_request", "该需求已完成、过期或被后续需求取代。");
     }
@@ -1654,6 +2080,9 @@ final class ArchitectService {
             if (data.has("active")) {
                 session.active = BuildPlan.id(data, "active");
             }
+            if (data.has("warehouse_center")) {
+                session.warehouseCenter = Wire.position(data.get("warehouse_center"), "warehouse_center");
+            }
             if (data.has("visual_watch") && session.active != null) {
                 JsonObject watch = Wire.object(data.get("visual_watch"), "visual_watch");
                 session.watch = new VisualWatch(Wire.string(watch.get("goal"), "visual goal"),
@@ -1688,6 +2117,9 @@ final class ArchitectService {
             JsonObject row = new JsonObject();
             if (session.active != null) {
                 row.addProperty("active", session.active.toString());
+            }
+            if (session.warehouseCenter != null) {
+                row.add("warehouse_center", Wire.position(session.warehouseCenter));
             }
             if (session.watch != null) {
                 JsonObject watch = new JsonObject();
@@ -1758,5 +2190,452 @@ final class ArchitectService {
         JsonObject result = new JsonObject();
         result.addProperty("ok", true);
         return result;
+    }
+
+    /** Pure zero-Minecraft helper class loadable by sub-5s offline Java tests without Brigadier/MC boot. */
+    static final class Logic {
+        static final Set<String> APPROVALS = Set.of("批准", "可以", "建吧", "同意", "开工", "approve", "go ahead");
+        static final Set<String> REJECTIONS = Set.of("拒绝", "先别建", "不批准", "取消", "取消方案", "reject", "cancel");
+        static final Set<String> RELOCATIONS = Set.of("换个地方", "换个位置", "换个施工点", "move it");
+        static final Set<String> SILENT_PAUSE_REASONS = Set.of(
+                "paused_by_request", "paused_for_design", "visual_checkpoint", "change_pending",
+                "change_rejected", "restart_verification", "server_stopping"
+        );
+        static final Set<String> SUPPLY_SHORTAGE_REASONS = Set.of(
+                "awaiting_materials", "warehouse_unreachable", "out_of_material", "out_of_tool",
+                "scaffold_material", "workstation_unreachable", "workshop_inventory", "material_preparation_timeout"
+        );
+        static final Set<String> SITE_PROTECTION_REASONS = Set.of(
+                "protected_facility", "protected_area", "outside_effect", "outside_worksite",
+                "outside_approved_area", "terrain_effect_outside_scope", "hazardous_terrain",
+                "unsafe_interaction", "terrain_clearance_changed"
+        );
+        static final Set<String> REACH_OR_STANCE_REASONS = Set.of(
+                "no_reachable_placement_stance", "no_reachable_break_stance", "placement_stalled",
+                "navigation_timeout", "planning_blocked", "planning_group_no_stance",
+                "planning_stance_changed", "survey_unreachable", "waiting_for_space"
+        );
+        static final List<String> FURNISHING_HINTS = List.of(
+                "bookshelf", "chair", "table", "bench", "stool", "desk", "shelf", "shelves", "counter",
+                "cupboard", "drawer", "cabinet", "couch", "sofa", "bed", "carpet", "rug", "banner",
+                "painting", "item_frame", "flower_pot", "potted_", "candle", "chandelier", "cushion",
+                "curtain", "trophy", "statue", "lectern", "enchanting_table", "jukebox", "note_block",
+                "bell", "armor_stand", "hanging_sign", "lantern", "torch"
+        );
+        static final Pattern IN_FLIGHT_CANCEL_RE = Pattern.compile(
+                "(?is)^(?:算了|算了吧|别建了|别盖了|别弄了|先别弄了|不用了|不要了|停|停下|停一下|停止|中止|放弃"
+                        + "|取消吧|取消设计|取消改图|stop|abort|never\\s*mind)[!！。？?\\s]*$"
+        );
+        static final Pattern IN_FLIGHT_SUPERSEDE_RE = Pattern.compile(
+                "(?is).*(?:重来|重新(?:设计|规划|建|盖|造|做|生成)|推倒重来|取消重做"
+                        + "|换(?:一)?(?:个|套|种)(?:方案|设计|建筑)"
+                        + "|不要.+(?:改(?:成|建|盖|做)|换(?:成|建)|建|盖|造)"
+                        + "|别建.+(?:改|换|建|盖)"
+                        + "|start\\s*over|redesign|scrap.*(?:and\\s+)?build|instead\\s+build).*"
+        );
+        static final Pattern IN_FLIGHT_PROGRESS_EXACT_RE = Pattern.compile(
+                "(?is)^(?:好了吗|快好了吗|好没|做好了吗|做完了吗|弄好了吗|搞定了吗|出图了吗|预览好了吗"
+                        + "|在干嘛|你在干嘛|在干什么|你在干什么|在做什么|什么情况|进度|什么进度|施工进度|施工状态"
+                        + "|现在什么状态|状态|建到哪了|建到哪里了|盖到哪了|完成多少步了?|还要多久|要多久|还得多久"
+                        + "|在吗|还在吗|卡住了吗|status|progress|are\\s+you\\s+there|almost\\s+done|is\\s+it\\s+ready|how\\s+long)[!！。？?\\s]*$"
+        );
+        static final Pattern IN_FLIGHT_PROGRESS_SUB_RE = Pattern.compile(
+                "(?is).*(?:好了吗|快好了吗|还要多久|要多久|建到哪|什么进度|施工进度|施工状态|在干嘛|在干什么|卡住了吗|almost\\s+done|how\\s+long).*"
+        );
+        static final Pattern IN_FLIGHT_MUTATION_RE = Pattern.compile(
+                "(?is).*(?:顺便|另外|再(?:加|添|补|改|换)|加(?:个|一|上|高|宽|大|层)|改(?:成|为|用|一下|大|小|高|低|宽)"
+                        + "|换(?:成|为|用)|替换|去掉|删掉|拆掉|移开|拓宽|缩小|拉高|压低|做大|做小|抬高|降低"
+                        + "|(?:窗户|玻璃|屋顶|外墙|墙面|地板|台阶|楼梯|大门|圆塔|塔楼|阳台|栏杆|烟囱).*(?:做|改|换|用|加|设)"
+                        + "|add\\s+|make\\s+the\\s+|change\\s+the\\s+|replace\\s+|swap\\s+|widen|raise|lower|remove).*"
+        );
+        static final Pattern IN_FLIGHT_READ_ONLY_RE = Pattern.compile(
+                "(?is).*(?:还差|还缺|缺什么|缺多少|差多少|材料|库存|箱子|木桶|够不够|够用吗"
+                        + "|能做什么|会做什么|介绍一下|有哪些|项目库|多高|多大|多宽|多深|多少格|多少块|几层|什么风格|用了什么|怎么操作|什么意思|为什么"
+                        + "|[?？]$|(?:吗|呢)[!！。？?\\s]*$"
+                        + "|what\\s+|how\\s+many|how\\s+tall|materials?|shortage|capabilities|projects?).*"
+        );
+        static final Pattern GREETING_RE = Pattern.compile(
+                "(?is)^(?:你好|您好|哈喽|嗨|hi|hello)[!！。？?\\s]*$"
+        );
+
+        private Logic() {}
+
+        static String chatReply(String input) {
+            return input == null ? "" : input.strip().toLowerCase(Locale.ROOT).replaceFirst("[。.!！?？]+$", "").strip();
+        }
+
+        static boolean isInFlightCancel(String message) {
+            return message != null && IN_FLIGHT_CANCEL_RE.matcher(message.strip()).matches();
+        }
+
+        static String classifyInFlightTurnName(String message) {
+            String trimmed = message == null ? "" : message.strip();
+            String reply = chatReply(trimmed);
+            if (APPROVALS.contains(reply)) {
+                return "APPROVAL_ATTEMPT";
+            }
+            if (IN_FLIGHT_SUPERSEDE_RE.matcher(trimmed).matches()) {
+                return "SUPERSEDE_DESIGN";
+            }
+            if (REJECTIONS.contains(reply) || IN_FLIGHT_CANCEL_RE.matcher(trimmed).matches()) {
+                return "CANCEL_IN_FLIGHT";
+            }
+            boolean hasMutation = IN_FLIGHT_MUTATION_RE.matcher(trimmed).matches();
+            if (IN_FLIGHT_PROGRESS_EXACT_RE.matcher(trimmed).matches()
+                    || (!hasMutation && IN_FLIGHT_PROGRESS_SUB_RE.matcher(trimmed).matches())) {
+                return "PROGRESS_CHECKIN";
+            }
+            if (!hasMutation && (GREETING_RE.matcher(trimmed).matches() || IN_FLIGHT_READ_ONLY_RE.matcher(trimmed).matches())) {
+                return "READ_ONLY_QUERY";
+            }
+            return "ADDENDUM_OR_MUTATION";
+        }
+
+        static boolean isDeferrableFurnishing(String itemId) {
+            if (itemId == null || itemId.isEmpty()) {
+                return false;
+            }
+            int colon = itemId.indexOf(':');
+            String path = (colon >= 0 ? itemId.substring(colon + 1) : itemId).toLowerCase(Locale.ROOT);
+            if (path.equals("glass") || path.equals("iron_bars") || path.equals("crafting_table")
+                    || path.equals("furnace") || path.equals("barrel") || path.equals("chest")
+                    || path.endsWith("_door") || path.endsWith("_trapdoor") || path.endsWith("_fence")
+                    || path.endsWith("_wall") || path.endsWith("_gate") || path.endsWith("_stained_glass")
+                    || path.endsWith("_pane") || path.endsWith("_bars")) {
+                return false;
+            }
+            for (String hint : FURNISHING_HINTS) {
+                if (path.contains(hint)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static boolean withinScanScopeCoords(int x, int y, int z, int cx, int cy, int cz,
+                                             int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                                             boolean includeSiteArea) {
+            long dx = (long) x - cx;
+            long dy = (long) y - cy;
+            long dz = (long) z - cz;
+            if (dx * dx + dy * dy + dz * dz <= 16L * 16L) {
+                return true;
+            }
+            return includeSiteArea
+                    && x >= minX && x <= maxX
+                    && y >= minY && y <= maxY
+                    && z >= minZ && z <= maxZ;
+        }
+
+        static Map<String, Integer> computeDigestMissing(JsonObject supply, boolean approved, Map<String, Integer> stocked) {
+            Map<String, Integer> missing = new TreeMap<>();
+            if (supply == null || !supply.has("requirements") || !supply.get("requirements").isJsonObject()) {
+                return missing;
+            }
+            for (var entry : supply.getAsJsonObject("requirements").entrySet()) {
+                String itemId = entry.getKey();
+                if (!ContractWire.SAFE_TOKEN.matcher(itemId).matches() || !entry.getValue().isJsonObject()) {
+                    continue;
+                }
+                JsonObject row = entry.getValue().getAsJsonObject();
+                int rawMiss = row.has("missing") ? Math.max(0, row.get("missing").getAsInt()) : 0;
+                int netMiss = rawMiss;
+                if (!approved) {
+                    int inPreviewChests = stocked == null ? 0 : Math.max(0, stocked.getOrDefault(itemId, 0));
+                    String eq = row.has("equivalent") && row.get("equivalent").isJsonPrimitive()
+                            ? row.get("equivalent").getAsString() : null;
+                    int eqInPreviewChests = (eq != null && stocked != null) ? Math.max(0, stocked.getOrDefault(eq, 0)) : 0;
+                    if (row.has("required") && row.get("required").isJsonPrimitive()) {
+                        int required = Math.max(0, row.get("required").getAsInt());
+                        int carried = row.has("npc") ? Math.max(0, row.get("npc").getAsInt()) : 0;
+                        int craftable = row.has("craftable") ? Math.max(0, row.get("craftable").getAsInt()) : 0;
+                        int eqCarried = row.has("alternate_owned") ? Math.max(0, row.get("alternate_owned").getAsInt()) : 0;
+                        long covered = (long) carried + craftable + inPreviewChests + eqCarried + eqInPreviewChests;
+                        int remainingDeficit = (int) Math.max(0L, required - covered);
+                        netMiss = row.has("missing") ? Math.min(rawMiss, remainingDeficit) : remainingDeficit;
+                    } else {
+                        netMiss = Math.max(0, rawMiss - inPreviewChests - eqInPreviewChests);
+                    }
+                }
+                if (netMiss > 0) {
+                    missing.put(itemId, netMiss);
+                }
+            }
+            return missing;
+        }
+
+        static String blockerProblemKey(UUID activeId, JsonObject job, JsonObject task) {
+            int cursor = 0;
+            if (job != null && job.has("processed") && job.get("processed").isJsonPrimitive()) {
+                cursor = job.get("processed").getAsInt();
+            } else if (task != null && task.has("processed") && task.get("processed").isJsonPrimitive()) {
+                cursor = task.get("processed").getAsInt();
+            }
+            String anchor = stepAnchor(job, task);
+            String category = blockerCategory(job, task);
+            return (activeId == null ? "none" : activeId.toString()) + "/" + cursor + "/" + anchor + "/" + category;
+        }
+
+        static String stepAnchor(JsonObject job, JsonObject task) {
+            JsonObject failure = extractObject(task, "last_failure");
+            if (failure == null) {
+                failure = extractObject(job, "last_failure");
+            }
+            if (failure != null && "remove_scaffold".equals(optString(failure, "operation"))) {
+                String pos = formatAnchorPos(failure.has("local") ? failure.get("local") : failure.get("pos"));
+                return pos.isEmpty() ? "remove_scaffold" : "remove_scaffold@" + pos;
+            }
+            JsonObject nextStep = extractObject(task, "next_step");
+            if (nextStep == null) {
+                nextStep = extractObject(job, "next_step");
+            }
+            if (nextStep != null) {
+                String pos = formatAnchorPos(nextStep.has("local") ? nextStep.get("local") : nextStep.get("pos"));
+                String op = optString(nextStep, "operation");
+                String block = optString(nextStep, "block");
+                StringBuilder sb = new StringBuilder();
+                if (!pos.isEmpty()) sb.append(pos);
+                if (!op.isEmpty()) sb.append(sb.length() > 0 ? ":" : "").append(op);
+                if (!block.isEmpty()) sb.append(sb.length() > 0 ? ":" : "").append(block);
+                if (sb.length() > 0) {
+                    return sb.toString();
+                }
+            }
+            if (job != null && job.has("next")) {
+                String pos = formatAnchorPos(job.get("next"));
+                if (!pos.isEmpty()) {
+                    return pos;
+                }
+            }
+            JsonObject prep = extractObject(job, "preparation");
+            if (prep == null) {
+                prep = extractObject(task, "preparation");
+            }
+            if (prep != null && prep.has("next")) {
+                String pos = formatAnchorPos(prep.get("next"));
+                if (!pos.isEmpty()) {
+                    return "clear@" + pos;
+                }
+            }
+            if (failure != null) {
+                String pos = formatAnchorPos(failure.has("pos") ? failure.get("pos") : failure.get("local"));
+                if (!pos.isEmpty()) {
+                    return pos;
+                }
+            }
+            return "";
+        }
+
+        static String blockerCategory(String reason) {
+            if (reason == null || reason.isBlank()) {
+                return "unknown";
+            }
+            String r = reason.strip();
+            if (SUPPLY_SHORTAGE_REASONS.contains(r)) {
+                return "supply_shortage";
+            }
+            if (r.startsWith("scaffold_") || r.equals("remove_scaffold")) {
+                return "scaffold_blocker";
+            }
+            if (SITE_PROTECTION_REASONS.contains(r)) {
+                return "site_protection";
+            }
+            if (REACH_OR_STANCE_REASONS.contains(r)) {
+                return "reach_or_stance";
+            }
+            return r;
+        }
+
+        static String blockerCategory(JsonObject job, JsonObject task) {
+            String reason = optString(job, "reason");
+            if (reason.isEmpty()) {
+                reason = optString(task, "reason");
+            }
+            JsonObject failure = extractObject(task, "last_failure");
+            if (failure == null) {
+                failure = extractObject(job, "last_failure");
+            }
+            String failureOp = optString(failure, "operation");
+            String failureReason = optString(failure, "reason");
+            String blockerReason = optString(failure, "blocker_reason");
+            if (reason.isEmpty()) {
+                reason = !failureReason.isEmpty() ? failureReason : blockerReason;
+            }
+            for (String candidate : List.of(reason, failureReason, blockerReason)) {
+                if (!candidate.isEmpty() && SUPPLY_SHORTAGE_REASONS.contains(candidate)) {
+                    return "supply_shortage";
+                }
+            }
+            if ("remove_scaffold".equals(failureOp)) {
+                return "scaffold_blocker";
+            }
+            for (String candidate : List.of(reason, failureReason, blockerReason)) {
+                if (!candidate.isEmpty() && candidate.startsWith("scaffold_")) {
+                    return "scaffold_blocker";
+                }
+            }
+            for (String candidate : List.of(reason, failureReason, blockerReason)) {
+                if (!candidate.isEmpty() && SITE_PROTECTION_REASONS.contains(candidate)) {
+                    return "site_protection";
+                }
+            }
+            for (String candidate : List.of(reason, failureReason, blockerReason)) {
+                if (!candidate.isEmpty() && REACH_OR_STANCE_REASONS.contains(candidate)) {
+                    return "reach_or_stance";
+                }
+            }
+            return reason.isEmpty() ? "unknown" : reason;
+        }
+
+        static String formatBlockerFallbackMessage(JsonObject job, JsonObject task, String reason, String category) {
+            String prefix = formatJobProgressPrefix(job, task);
+            String coord = extractDisplayCoord(job, task);
+            String coordNote = coord.isEmpty() ? "" : "（局部坐标 " + coord + "）";
+            return switch (category) {
+                case "scaffold_blocker" -> prefix + "临时脚手架回收路线受阻" + coordNote
+                        + "，我已在安全位停稳；清理阻挡后点击继续即可。";
+                case "site_protection" -> prefix + "目标位" + coordNote
+                        + "紧邻受保护设施、危险地形或选区边界，已停工避让；请现场确认或局部改图后再继续。";
+                case "reach_or_stance" -> prefix + "当前构件" + coordNote
+                        + "暂无可达落脚点，已在当前工序停稳；可清理周边障碍或调整方案后继续。";
+                default -> switch (reason == null ? "" : reason) {
+                    case "site_not_loaded", "checkpoint_npc_unavailable" -> prefix
+                            + "施工区块或工人尚未加载，走近工地加载区块后点击继续即可。";
+                    default -> prefix + "在当前节点" + coordNote + "暂停等待确认，请查看现场后选择继续或取消。";
+                };
+            };
+        }
+
+        static String formatJobProgressPrefix(JsonObject job, JsonObject task) {
+            if (job == null && task == null) {
+                return "";
+            }
+            int ver = job != null && job.has("building_version") ? job.get("building_version").getAsInt()
+                    : (task != null && task.has("building_version") ? task.get("building_version").getAsInt() : 1);
+            int processed = job != null && job.has("processed") ? job.get("processed").getAsInt()
+                    : (task != null && task.has("processed") ? task.get("processed").getAsInt() : 0);
+            int total = job != null && job.has("total") ? job.get("total").getAsInt()
+                    : (task != null && task.has("total") ? task.get("total").getAsInt() : 0);
+            int placed = job != null && job.has("placed") ? job.get("placed").getAsInt()
+                    : (task != null && task.has("placed") ? task.get("placed").getAsInt() : -1);
+            int targetCount = job != null && job.has("target_count") ? job.get("target_count").getAsInt()
+                    : (task != null && task.has("target_count") ? task.get("target_count").getAsInt() : total);
+            String phaseRaw = optString(job, "current_phase");
+            String phaseLabel = switch (phaseRaw) {
+                case "FOUNDATION_STAIRS" -> "基础与踏步";
+                case "STRUCTURE" -> "主体结构";
+                case "ROOF" -> "屋檐封顶";
+                case "FURNISHING" -> "门窗软装";
+                default -> "";
+            };
+            StringBuilder sb = new StringBuilder("V").append(ver);
+            if (!phaseLabel.isEmpty()) {
+                sb.append(' ').append(phaseLabel);
+            }
+            if (placed >= 0 && targetCount > 0) {
+                sb.append("（已落位 ").append(placed).append('/').append(targetCount).append(" 格）");
+            } else if (total > 0) {
+                sb.append("（进度 ").append(processed).append('/').append(total).append("）");
+            }
+            sb.append("：");
+            return sb.toString();
+        }
+
+        static String extractDisplayCoord(JsonObject job, JsonObject task) {
+            JsonObject failure = extractObject(task, "last_failure");
+            if (failure != null && "remove_scaffold".equals(optString(failure, "operation")) && failure.has("local")) {
+                return formatAnchorPos(failure.get("local"));
+            }
+            JsonObject next = extractObject(task, "next_step");
+            if (next == null) {
+                next = extractObject(job, "next_step");
+            }
+            if (next != null && next.has("local")) {
+                return formatAnchorPos(next.get("local"));
+            }
+            if (failure != null && failure.has("local")) {
+                return formatAnchorPos(failure.get("local"));
+            }
+            return "";
+        }
+
+        static boolean hasDeferrableShortage(JsonObject stock) {
+            if (stock == null || !stock.has("requirements") || !stock.get("requirements").isJsonObject()) {
+                return false;
+            }
+            for (var entry : stock.getAsJsonObject("requirements").entrySet()) {
+                if (entry.getValue().isJsonObject()
+                        && entry.getValue().getAsJsonObject().has("missing")
+                        && entry.getValue().getAsJsonObject().get("missing").getAsInt() > 0
+                        && isDeferrableFurnishing(entry.getKey())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static List<ChatActionButton> fallbackBlockerButtons(UUID activeId, String category, boolean deferrableShortage) {
+            String target = activeId == null ? null : activeId.toString();
+            List<ChatActionButton> buttons = new ArrayList<>();
+            if ("supply_shortage".equals(category) || deferrableShortage) {
+                if (target != null) {
+                    buttons.add(new ChatActionButton(
+                            ChatActionKind.SKIP_SHORTAGE_FURNISHING, "跳过缺料软装继续", target,
+                            Map.of(), "primary", "暂缓紧缺软装，继续推进主体工程"
+                    ));
+                }
+                buttons.add(new ChatActionButton(
+                        ChatActionKind.RESCAN_SUPPLY, "重扫供料箱", null,
+                        Map.of(), buttons.isEmpty() ? "primary" : "secondary", "重新盘点已授权供料区或附近 16 格箱子"
+                ));
+            }
+            if (target != null) {
+                buttons.add(new ChatActionButton(
+                        ChatActionKind.RESUME_JOB, "继续施工", target,
+                        Map.of(), buttons.isEmpty() ? "primary" : "secondary", "现场已处理妥当，恢复当前工程"
+                ));
+                buttons.add(new ChatActionButton(
+                        ChatActionKind.CANCEL_JOB, "取消施工", target,
+                        Map.of(), "danger", "终止本次施工任务并回收临时方块"
+                ));
+            }
+            return buttons;
+        }
+
+        private static JsonObject extractObject(JsonObject parent, String key) {
+            if (parent != null && parent.has(key) && parent.get(key).isJsonObject()) {
+                return parent.getAsJsonObject(key);
+            }
+            return null;
+        }
+
+        private static String optString(JsonObject obj, String key) {
+            if (obj != null && obj.has(key) && obj.get(key).isJsonPrimitive()) {
+                return obj.get(key).getAsString().strip();
+            }
+            return "";
+        }
+
+        private static String formatAnchorPos(JsonElement el) {
+            if (el == null || el.isJsonNull()) {
+                return "";
+            }
+            if (el.isJsonArray()) {
+                JsonArray arr = el.getAsJsonArray();
+                if (arr.size() == 3) {
+                    return arr.get(0).getAsInt() + "," + arr.get(1).getAsInt() + "," + arr.get(2).getAsInt();
+                }
+            }
+            if (el.isJsonObject()) {
+                JsonObject obj = el.getAsJsonObject();
+                if (obj.has("x") && obj.has("y") && obj.has("z")) {
+                    return obj.get("x").getAsInt() + "," + obj.get("y").getAsInt() + "," + obj.get("z").getAsInt();
+                }
+            }
+            if (el.isJsonPrimitive()) {
+                return el.getAsString().strip();
+            }
+            return "";
+        }
     }
 }

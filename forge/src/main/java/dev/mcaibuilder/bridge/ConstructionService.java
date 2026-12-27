@@ -4,11 +4,17 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import dev.duzo.players.entities.FakePlayerEntity;
+import dev.mcaibuilder.bridge.contracts.BuildPhase;
+import dev.mcaibuilder.bridge.contracts.StepContract;
 import dev.mcaibuilder.bridge.sim.ConnectedStateMatcher;
 import dev.mcaibuilder.bridge.sim.SimBlockState;
+import dev.mcaibuilder.bridge.sim.SimConstructionSafety;
 import dev.mcaibuilder.bridge.sim.SimFace;
 import dev.mcaibuilder.bridge.sim.SimPhysics;
 import dev.mcaibuilder.bridge.sim.SimPos;
+import dev.mcaibuilder.bridge.sim.VoxelPathfinder;
+import dev.mcaibuilder.bridge.sim.VoxelReach;
+import dev.mcaibuilder.bridge.sim.VoxelWorldView;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
@@ -45,15 +51,18 @@ import java.util.UUID;
 import dev.mcaibuilder.bridge.ConstructionJob.State;
 
 final class ConstructionService {
-    private static final int ACTION_INTERVAL_TICKS = 6;
-    private static final int NEARBY_PLACEMENT_INTERVAL_TICKS = 2;
-    private static final int PLACEMENT_LIMIT_TICKS = 1200;
+    private static final int ACTION_INTERVAL_TICKS = 1;
+    private static final int NEARBY_PLACEMENT_INTERVAL_TICKS = 1;
+    private static final int CO_REACHABLE_INTERVAL_TICKS = 1;
+    private static final int PLACEMENT_LIMIT_TICKS = 3600;
     private static final String SCAFFOLD_CLEANUP_UNREACHABLE = "scaffold_cleanup_unreachable";
     private static final String SCAFFOLD_CLEANUP_BLOCKED = "scaffold_cleanup_blocked";
     private static final String SCAFFOLD_DESCENT = "scaffold_descent";
     private static final String PLANNING_BLOCKED = "planning_blocked";
     private static final Set<String> REOPENED_CHECKPOINT = Set.of("restart_verification", "server_stopping", "worksite_permission_inactive");
-    private static final BlockState AIR = Blocks.AIR.defaultBlockState();
+    private static BlockState air() {
+        return Blocks.AIR.defaultBlockState();
+    }
     private static final Set<String> PLACEMENT_FAILURES = Set.of(
             "no_reachable_placement_stance", "no_reachable_break_stance", "navigation_timeout", "placement_stalled",
             "scaffold_route_blocked", "scaffold_aim_changed", "placement_rejected", "waiting_for_space", "project_pair_pending");
@@ -77,9 +86,13 @@ final class ConstructionService {
     private final Map<String, BuildPlan> completedLighting = new HashMap<>();
     private JsonObject history = new JsonObject();
     private ConstructionJob current;
+    private List<WorkStep> cachedPendingStepsRef = null;
+    private int cachedPendingCursor = -1;
+    private final Map<SimPos, Integer> cachedPendingCounts = new HashMap<>();
     private UUID surveyNpc;
     private Registration candidate;
     private final Map<UUID, Warehouse.Source> warehouses = new HashMap<>();
+    private final Map<UUID, BuildPhase> lastExecutedPhase = new HashMap<>();
     private long nextCheckpoint;
     private BlockPos pendingStockVisit;
     private long stockVisitUntil;
@@ -223,7 +236,7 @@ final class ConstructionService {
             }
             BlockState state = level.getBlockState(pos);
             BuildPlan.Target target = plan.at(pos);
-            if (state.isAir() || (target != null && target.state() == state) || cells.containsKey(pos)) {
+            if (state.isAir() || (target != null && target.matches(state)) || cells.containsKey(pos)) {
                 continue;
             }
             Clearance.Finding finding = inspect.inspect(pos);
@@ -256,7 +269,7 @@ final class ConstructionService {
                 continue;
             }
             BlockState actual = level.getBlockState(pos);
-            if (actual.isAir() || cells.containsKey(pos) || plan.at(pos) != null && plan.at(pos).state() == actual) {
+            if (actual.isAir() || cells.containsKey(pos) || plan.at(pos) != null && plan.at(pos).matches(actual)) {
                 continue;
             }
             Clearance.Finding finding = clearance.inspect(pos);
@@ -374,6 +387,32 @@ final class ConstructionService {
         violations.forEach((sp, code) -> obstacles.putIfAbsent(new BlockPos(sp.x(), sp.y(), sp.z()), code));
     }
 
+    private BuildPlan scheduleWithLiveTerrain(BuildPlan rawPlan, Set<BlockPos> excludedWorldCells) {
+        return rawPlan.withLiveTerrainSchedule(simPos -> {
+            BlockPos bp = new BlockPos(simPos.x(), simPos.y(), simPos.z());
+            if (rawPlan.byPosition().containsKey(bp) || excludedWorldCells.contains(bp) || !level.hasChunkAt(bp)) {
+                return false;
+            }
+            BlockState s = level.getBlockState(bp);
+            return !s.isAir()
+                    && s.getFluidState().isEmpty()
+                    && !WorldObservation.hazard(s)
+                    && !isAutoMergeableGroundCover(s)
+                    && !s.getCollisionShape(level, bp).isEmpty();
+        });
+    }
+
+    private boolean isAllowedRevisionGroundCover(BlockPos pos, Clearance clearance, BuildSite.Box survey) {
+        if (survey == null || !site.canWorkAt(level, pos)) {
+            return false;
+        }
+        Clearance.Finding finding = clearance.inspect(pos);
+        return finding.risk() == null && !finding.cells().isEmpty()
+                && finding.cells().stream().allMatch(affected -> survey.contains(affected)
+                        && site.canWorkAt(level, affected)
+                        && isAutoMergeableGroundCover(level.getBlockState(affected)));
+    }
+
     private InitialBuild validateInitial(JsonObject payload, boolean reportObstacles, boolean surveyed,
                                          boolean autonomous) {
         requireWritable();
@@ -385,20 +424,21 @@ final class ConstructionService {
         if (current != null && current.state.active()) {
             throw Wire.conflict("job_active", "Pause and propose a change, or finish the active job");
         }
-        BuildPlan plan = BuildPlan.read(payload, site, palette, surveyed);
-        requireImmutableVersion(plan);
+        BuildPlan parsedPlan = BuildPlan.read(payload, site, palette, surveyed);
+        requireImmutableVersion(parsedPlan);
         int latest = registered.values().stream().filter(entry -> entry.disposition().equals("approved")
-                        && plan.samePlacement(entry.plan())).mapToInt(entry -> entry.plan().version()).max().orElse(0);
+                        && parsedPlan.samePlacement(entry.plan())).mapToInt(entry -> entry.plan().version()).max().orElse(0);
         if (latest > 0) {
-            throw Wire.conflict(plan.version() < latest ? "stale_version" : "change_required",
+            throw Wire.conflict(parsedPlan.version() < latest ? "stale_version" : "change_required",
                     "Use version review for an existing placement");
         }
 
         site.requireLoaded(level);
         List<WorkStep> placements = new ArrayList<>();
         Map<BlockPos, String> obstacles = new LinkedHashMap<>();
-        Map<BlockPos, BlockState> preparation = plan.terrain() == null ? clearance(plan, obstacles)
-                : explicitClearance(plan, obstacles, autonomous);
+        Map<BlockPos, BlockState> preparation = parsedPlan.terrain() == null ? clearance(parsedPlan, obstacles)
+                : explicitClearance(parsedPlan, obstacles, autonomous);
+        BuildPlan plan = scheduleWithLiveTerrain(parsedPlan, preparation.keySet());
         if (plan.terrain() != null) {
             checkTerrainSupport(plan, preparation.keySet(), obstacles);
             for (BlockPos landing : plan.terrain().landings()) {
@@ -418,9 +458,9 @@ final class ConstructionService {
         List<WorkStep> removal = clearanceSteps(plan, preparation, strategy);
         for (BuildPlan.Target target : plan.targets()) {
             BlockPos pos = target.world();
-            BlockState actual = preparation.containsKey(pos) ? AIR : level.getBlockState(pos);
+            BlockState actual = preparation.containsKey(pos) ? air() : level.getBlockState(pos);
             WorkStep step = new WorkStep(target, actual, false);
-            if (actual != target.state() && !obstacles.containsKey(pos)) {
+            if (!target.matches(actual) && !obstacles.containsKey(pos)) {
                 try {
                     requirePlacementSite(step);
                 } catch (Wire.Problem obstacle) {
@@ -827,7 +867,7 @@ final class ConstructionService {
         initial.clearance().forEach(step -> clearance.addAll(step.affected()));
         for (WorkStep step : initial.placements()) {
             shown.add(step.pos());
-            boolean retained = step.before() == step.after();
+            boolean retained = step.target().matches(step.before());
             if (retained) {
                 keep++;
             }
@@ -861,7 +901,7 @@ final class ConstructionService {
                 row.add("local", Wire.position(initial.plan().localPosition(pos)));
                 row.addProperty("category", "remove");
                 row.add("actual", Wire.state(level.getBlockState(pos)));
-                row.add("desired", Wire.state(AIR));
+                row.add("desired", Wire.state(air()));
                 changes.add(row);
                 remove++;
             }
@@ -874,11 +914,11 @@ final class ConstructionService {
                 BlockPos pos = entry.getKey();
                 JsonObject row = new JsonObject();
                 row.add("world", Wire.position(pos));
-                row.add("local", Wire.position(WorkStep.clear(initial.plan(), pos, AIR).target().local()));
+                row.add("local", Wire.position(WorkStep.clear(initial.plan(), pos, air()).target().local()));
                 row.addProperty("category", "conflict");
                 row.addProperty("reason", entry.getValue());
                 row.add("actual", Wire.state(level.getBlockState(pos)));
-                row.add("desired", Wire.state(AIR));
+                row.add("desired", Wire.state(air()));
                 changes.add(row);
             }
         }
@@ -960,10 +1000,11 @@ final class ConstructionService {
             throw Wire.conflict("job_finished", "Only the current running, paused, or completed placement can be changed");
         }
         BuildPlan next = BuildPlan.read(payload, site, palette, true);
-        if ((current.plan.terrain() != null || next.terrain() != null)
-                && (!java.util.Objects.equals(current.plan.terrain(), next.terrain())
-                    || !current.plan.byPosition().keySet().equals(next.byPosition().keySet()) || current.preparing())) {
-            throw Wire.conflict("terrain_amendment_scope", "开工后只能在清障完成后修改原目标格的材料或状态，沿用基础和开挖范围。");
+        if ((current.plan.terrain() != null) != (next.terrain() != null)) {
+            throw Wire.conflict("terrain_amendment_scope", "地形模式在开工后不能切换。");
+        }
+        if (current.plan.terrain() != null && current.preparing()) {
+            throw Wire.conflict("terrain_amendment_scope", "请等初始场地清障完成后再提交改图。");
         }
         requireUnused(next.id());
         if (!current.plan.samePlacement(next)) {
@@ -974,7 +1015,33 @@ final class ConstructionService {
         }
         requireImmutableVersion(next);
         site.requireLoaded(level);
-        return next;
+        boolean allowProjectBlocks = current.plan.sourceProject() != null || next.sourceProject() != null;
+        if (next.terrain() != null) {
+            for (BlockPos pos : next.terrain().excavation()) {
+                if (current.clearancePositions.contains(pos)) {
+                    continue;
+                }
+                if (!site.canWorkAt(level, pos)) {
+                    throw Wire.conflict("site_not_loaded", "请走近预计施工的位置，让工地加载后再继续。");
+                }
+                BlockState actual = current.scaffolds.containsKey(pos) ? air() : level.getBlockState(pos);
+                if (!actual.isAir()
+                        && !ChangeReview.ownsCell(level, current.snapshot, current.plan, palette, allowProjectBlocks, pos, actual)
+                        && !isAutoMergeableGroundCover(actual)) {
+                    throw Wire.conflict("terrain_amendment_scope", "开工后改图不能新增实心开挖，请先完成开挖审批或仅自动清理地表草雪。");
+                }
+            }
+        }
+        Set<BlockPos> excluded = new HashSet<>(current.clearancePositions);
+        excluded.addAll(current.scaffolds.keySet());
+        for (BlockPos oldPos : current.plan.byPosition().keySet()) {
+            if (next.at(oldPos) == null
+                    && ChangeReview.ownsCell(level, current.snapshot, current.plan, palette, allowProjectBlocks,
+                            oldPos, level.getBlockState(oldPos))) {
+                excluded.add(oldPos);
+            }
+        }
+        return scheduleWithLiveTerrain(next, excluded);
     }
 
     JsonObject change() {
@@ -1017,26 +1084,81 @@ final class ConstructionService {
         var scaffolds = new LinkedHashMap<>(current.scaffolds);
         var previousSupply = current.supply;
         var previous = current;
+        boolean allowProjectBlocks = previous.plan.sourceProject() != null || next.sourceProject() != null;
+        boolean completedLocalized = previous.state == State.COMPLETED && next.terrain() == null && next.localized();
         List<WorkStep> steps = check.steps();
-        if (next.terrain() != null) {
-            var amended = new ArrayList<>(previous.steps.stream().filter(WorkStep::clearance).toList());
-            amended.addAll(steps);
-            steps = amended;
+        List<BuildPlan.Target> keptTargets = new ArrayList<>();
+        int keptOwnedCount = 0;
+        if (!completedLocalized) {
+            Set<BlockPos> pendingPlacementPositions = new HashSet<>();
+            for (WorkStep ws : check.steps()) {
+                if (!ws.remove()) {
+                    pendingPlacementPositions.add(ws.pos());
+                }
+            }
+            List<WorkStep> completedPrefix = new ArrayList<>();
+            for (BuildPlan.Target kt : next.targets()) {
+                if (!pendingPlacementPositions.contains(kt.world())) {
+                    keptTargets.add(kt);
+                }
+            }
+            if (next.terrain() != null) {
+                for (int i = 0; i < Math.min(previous.cursor, previous.steps.size()); i++) {
+                    WorkStep prevStep = previous.steps.get(i);
+                    if (prevStep.clearance()) {
+                        completedPrefix.add(WorkStep.clear(next, prevStep.pos(), prevStep.before()));
+                    }
+                }
+            }
+            for (BuildPlan.Target kt : keptTargets) {
+                BlockState actual = scaffolds.containsKey(kt.world()) ? air() : level.getBlockState(kt.world());
+                boolean owned = ChangeReview.ownsCell(level, snapshot, previous.plan, palette, allowProjectBlocks,
+                        kt.world(), actual);
+                if (owned) {
+                    keptOwnedCount++;
+                }
+                completedPrefix.add(new WorkStep(kt, owned ? air() : kt.state(), false));
+            }
+            if (!completedPrefix.isEmpty()) {
+                var amended = new ArrayList<WorkStep>(completedPrefix.size() + check.steps().size());
+                amended.addAll(completedPrefix);
+                amended.addAll(check.steps());
+                steps = List.copyOf(amended);
+            }
         }
         snapshot.track(next);
-        snapshot.track(check.steps());
+        snapshot.track(steps);
         archiveCurrent(next.id());
         current = new ConstructionJob(next, worker.id(), predecessor, check.report(), snapshot, steps);
+        current.autonomous = previous.autonomous;
+        current.clearancePositions.addAll(previous.clearancePositions);
+        current.cursor = steps.size() - check.steps().size();
+        current.placed = keptOwnedCount;
+        int recordIndex = 0;
         if (next.terrain() != null) {
-            current.autonomous = previous.autonomous;
-            current.cursor = steps.size() - check.steps().size();
             for (var row : previous.records) {
                 var receipt = row.getAsJsonObject();
                 if ("clear".equals(receipt.get("operation").getAsString())) {
-                    current.records.add(receipt.deepCopy());
-                    if ("removed".equals(receipt.get("status").getAsString())) current.removed++;
+                    JsonObject copy = receipt.deepCopy();
+                    copy.addProperty("step", recordIndex++);
+                    current.records.add(copy);
+                    if ("removed".equals(receipt.get("status").getAsString())) {
+                        current.removed++;
+                    }
                 }
             }
+        }
+        for (BuildPlan.Target kt : keptTargets) {
+            BlockState actual = scaffolds.containsKey(kt.world()) ? air() : level.getBlockState(kt.world());
+            boolean owned = ChangeReview.ownsCell(level, snapshot, previous.plan, palette, allowProjectBlocks,
+                    kt.world(), actual);
+            WorkStep keptStep = new WorkStep(kt, owned ? air() : kt.state(), false);
+            JsonObject record = keptStep.json(owned ? "placed" : "already_present");
+            record.addProperty("step", recordIndex++);
+            record.addProperty("tick", level.getGameTime());
+            record.add("before", Wire.state(owned ? air() : actual));
+            record.add("actual", Wire.state(actual));
+            current.records.add(record);
         }
         current.supply = site.survival() ? new SupplyCheckpoint(owner) : null;
         if (current.supply != null && previousSupply != null) {
@@ -1072,21 +1194,48 @@ final class ConstructionService {
 
     private ChangeReview review(BuildPlan next) {
         site.requireLoaded(level);
+        boolean allowProjectBlocks = current.plan.sourceProject() != null || next.sourceProject() != null;
+        boolean baseCompleted = current.state == State.COMPLETED;
         Set<BlockPos> activeScaffolds = current.scaffolds.keySet();
-        ChangeReview check = ChangeReview.inspect(level, site, current.plan, next, current.snapshot, activeScaffolds, step -> {
-            if (next.terrain() != null && step.remove() && !current.snapshot.owns(step.pos())) {
-                throw Wire.conflict("terrain_clearance_changed", "现场有未批准的新增障碍。");
+        Set<BlockPos> effectiveCleared = new HashSet<>(current.clearancePositions);
+        effectiveCleared.addAll(activeScaffolds);
+        for (BlockPos oldPos : current.plan.byPosition().keySet()) {
+            if (next.at(oldPos) == null
+                    && ChangeReview.ownsCell(level, current.snapshot, current.plan, palette, allowProjectBlocks,
+                            oldPos, level.getBlockState(oldPos))) {
+                effectiveCleared.add(oldPos);
             }
-            BlockState actual = activeScaffolds.contains(step.pos()) ? AIR : level.getBlockState(step.pos());
+        }
+        Map<BlockPos, String> structuralViolations = new LinkedHashMap<>();
+        if (next.terrain() != null) {
+            checkTerrainSupport(next, effectiveCleared, structuralViolations);
+        }
+        var survey = next.terrain() != null ? TerrainDesign.surveyBox(site) : null;
+        var clearanceInspector = new Clearance(level, site);
+        ChangeReview check = ChangeReview.inspect(
+                level, site, current.plan, next, current.snapshot, palette, baseCompleted,
+                activeScaffolds, structuralViolations, step -> {
+            BlockState actual = activeScaffolds.contains(step.pos()) ? air() : level.getBlockState(step.pos());
+            if (next.terrain() != null && step.remove()
+                    && !ChangeReview.ownsCell(level, current.snapshot, current.plan, palette, allowProjectBlocks,
+                            step.pos(), actual)) {
+                boolean allowedGroundCover = step.clearance()
+                        && next.at(step.pos()) != null
+                        && !current.plan.byPosition().containsKey(step.pos())
+                        && isAllowedRevisionGroundCover(step.pos(), clearanceInspector, survey);
+                if (!allowedGroundCover) {
+                    throw Wire.conflict("terrain_clearance_changed", "现场有未批准的新增障碍。");
+                }
+            }
             requireSafeMutation(step, actual, Set.of());
         });
         if (current.supply != null) {
             check.report().add("supply", supplySummary(current.supply.owner, check.steps(), 0));
         }
         if (next.terrain() != null) {
-            addTerrainReport(check.report(), next, current.clearancePositions, activeScaffolds);
+            addTerrainReport(check.report(), next, effectiveCleared, activeScaffolds);
             if (next.terrain().landings().stream().anyMatch(pos -> !TerrainDesign.plannedStandable(
-                    level, next, current.clearancePositions, activeScaffolds, pos))) {
+                    level, next, effectiveCleared, activeScaffolds, pos))) {
                 throw Wire.conflict("terrain_landing_unusable", "改图后批准的站位失去支撑或净空。");
             }
         }
@@ -1306,7 +1455,7 @@ final class ConstructionService {
             Item potPlant = !step.remove() ? step.target().potPlant() : net.minecraft.world.item.Items.AIR;
             String potId = potPlant == net.minecraft.world.item.Items.AIR ? null : Warehouse.id(potPlant);
             boolean stepMissing = false;
-            if (!step.remove() && step.before() != step.after()) {
+            if (!step.remove() && !step.target().matches(step.before())) {
                 boolean primaryShort = itemId != null && availableQuota.getOrDefault(itemId, 0) < units;
                 boolean potShort = potId != null && availableQuota.getOrDefault(potId, 0) < 1;
                 stepMissing = primaryShort || potShort;
@@ -1320,7 +1469,7 @@ final class ConstructionService {
                     idx++;
                 }
             } else {
-                if (!step.remove() && step.before() != step.after()) {
+                if (!step.remove() && !step.target().matches(step.before())) {
                     if (itemId != null) {
                         availableQuota.put(itemId, Math.max(0, availableQuota.getOrDefault(itemId, 0) - units));
                     }
@@ -1363,7 +1512,7 @@ final class ConstructionService {
         var target = new BuildPlan.Target(BlockPos.ZERO, site.spawn(), Blocks.DIRT.defaultBlockState(),
                 net.minecraft.world.item.Items.DIRT);
         int height = current.plan.worldBounds().max().getY() - current.plan.worldBounds().min().getY();
-        return java.util.Collections.nCopies(Math.max(1, Math.min(48, height)), new WorkStep(target, AIR, false));
+        return java.util.Collections.nCopies(Math.max(1, Math.min(48, height)), new WorkStep(target, air(), false));
     }
 
     private void resupply(List<WorkStep> steps, int cursor) {
@@ -1388,7 +1537,7 @@ final class ConstructionService {
             schedule();
         } else {
             supply.phase = worker.activity().equals("processing_materials") ? "processing" : "to_warehouse";
-            current.nextTick = level.getGameTime() + 4;
+            current.nextTick = level.getGameTime() + (supply.phase.equals("processing") ? 2 : 1);
         }
         checkpoint();
     }
@@ -1422,7 +1571,8 @@ final class ConstructionService {
     }
 
     private void prepare(List<WorkStep> steps) {
-        List<BuildPlan.Target> supplied = steps.stream().filter(step -> !step.remove() && step.before() != step.after())
+        List<BuildPlan.Target> supplied = steps.stream()
+                .filter(step -> !step.remove() && !step.target().matches(step.before()))
                 .map(WorkStep::target).toList();
         worker.prepare(supplied, steps.stream().anyMatch(WorkStep::remove));
     }
@@ -1489,10 +1639,21 @@ final class ConstructionService {
     }
 
     private void scheduleAfter(WorkStep previous) {
+        var action = current.planning.action();
+        if (action != null && current.cursor >= action.end()) {
+            schedule();
+            return;
+        }
         WorkStep next = current.steps.get(current.cursor);
+        boolean placement = !previous.remove() && !next.remove() && next.before().isAir();
+        if (placement && level.hasChunkAt(next.pos())
+                && (current.supply == null || worker.hasSupply(next)) && worker.canPlaceHere(next)) {
+            current.nextTick = level.getGameTime() + CO_REACHABLE_INTERVAL_TICKS;
+            return;
+        }
         boolean sameCluster = previous.stepContract().clusterId() != null
                 && previous.stepContract().clusterId().equals(next.stepContract().clusterId());
-        boolean adjacent = !previous.remove() && !next.remove() && next.before().isAir()
+        boolean adjacent = placement
                 && (sameCluster && previous.pos().distSqr(next.pos()) <= 25
                 || (current.plan.optimizedCottage() || current.plan.voxel()) && previous.pos().distSqr(next.pos()) <= 2);
         current.nextTick = level.getGameTime() + (adjacent ? NEARBY_PLACEMENT_INTERVAL_TICKS : ACTION_INTERVAL_TICKS);
@@ -1611,7 +1772,12 @@ final class ConstructionService {
     }
 
     void externalEdit(ServerLevel editedLevel, Entity entity, BlockPos pos) {
-        if (editedLevel == level && current != null && !worker.isActor(entity)) {
+        if (editedLevel == level && !worker.isActor(entity)) {
+            invalidateWorkerNavigation();
+            if (current == null) {
+                return;
+            }
+            current.snapshot.revokeExternal(pos);
             if (site.area().contains(pos)) {
                 current.planning.invalidate("planning_world_changed");
                 current.planning.resetAttempts();
@@ -1638,6 +1804,9 @@ final class ConstructionService {
                 && current.planning.action() == null && !current.planning.waiting()) && pendingStockVisit == null);
         if (journalBlocked || current == null) {
             return;
+        }
+        if (current.state == State.RUNNING) {
+            worker.tickMotion();
         }
         if (current.planning.expire(current)) {
             stopPlanningAtCheckpoint();
@@ -1738,6 +1907,11 @@ final class ConstructionService {
             persist();
             return;
         }
+        if (hasActiveSupplySweep()) {
+            resupply(current.needsScaffoldDirt ? scaffoldDirt() : current.steps,
+                    current.needsScaffoldDirt ? 0 : current.cursor);
+            return;
+        }
         if (current.supplyChoice != null) {
             List<WorkStep> steps = current.needsScaffoldDirt ? scaffoldDirt() : current.steps;
             int cursor = current.needsScaffoldDirt ? 0 : current.cursor;
@@ -1768,8 +1942,20 @@ final class ConstructionService {
         }
         preferReachablePlacement();
         WorkStep step = current.steps.get(current.cursor);
+        updateUpcomingWorkerTargets(step);
         if (!level.hasChunkAt(step.pos())) {
             throw Wire.conflict("site_not_loaded", "请走近下一段工地。");
+        }
+        if (!step.remove()) {
+            BuildPhase prevPhase = lastExecutedPhase.get(current.plan.id());
+            BuildPhase curPhase = step.stepContract().phase();
+            if (prevPhase != null && prevPhase != curPhase && !current.scaffolds.isEmpty()) {
+                if (!worker.cleanScaffolds()) {
+                    checkpoint();
+                    return;
+                }
+            }
+            lastExecutedPhase.put(current.plan.id(), curPhase);
         }
         BlockPos secondaryPos = step.secondary();
         if (current.scaffolds.containsKey(step.pos())
@@ -1783,7 +1969,23 @@ final class ConstructionService {
                 return;
             }
         }
+        if (!step.remove() && !step.after().getCollisionShape(level, step.pos()).isEmpty()
+                && !current.scaffolds.isEmpty()
+                && hasNonScaffoldPlacementSupport(step)
+                && worker instanceof FakePlayersWorker fpWorker) {
+            BlockPos belowScaffold = findColumnScaffoldBelow(step.pos());
+            if (belowScaffold != null && !fpWorker.reclaimScaffoldBeforeCap(belowScaffold)) {
+                checkpoint();
+                return;
+            }
+        }
         if (current.supply != null && current.supply.phase.equals("preparing") && !step.clearance()) {
+            if (nextSupplyMissing(current.supply.owner) && !current.scaffolds.isEmpty()) {
+                if (!worker.cleanScaffolds()) {
+                    checkpoint();
+                    return;
+                }
+            }
             checkSupply();
             if (current.state != State.RUNNING) {
                 persist();
@@ -1792,6 +1994,8 @@ final class ConstructionService {
         }
         BlockState actual = level.getBlockState(step.pos());
         var following = current.plan.at(step.pos());
+        JsonObject preStatus = worker.status();
+        boolean wasMovingBeforeStep = preStatus != null && preStatus.has("moving") && preStatus.get("moving").getAsBoolean();
         ConstructionWorker.Result result;
         if ((step.remove() ? matches(actual, step.after()) : step.target().matches(actual) || installedDoorMatches(step, actual))
                 || step.clearance() && following != null && following.matches(actual)) {
@@ -1808,12 +2012,26 @@ final class ConstructionService {
                     return;
                 }
                 if (step.target().paired() && !level.getBlockState(step.pos().above()).isAir()) {
-                    admitObstacle(new WorkStep(current.plan.at(step.pos().above()), AIR, false));
+                    admitObstacle(new WorkStep(current.plan.at(step.pos().above()), air(), false));
                     return;
                 }
             }
-            WorkStep live = step.remove() && actual != step.before()
-                    ? WorkStep.clear(current.plan, step.pos(), actual) : step;
+            WorkStep live = step;
+            if (step.remove() && !matches(actual, step.before())) {
+                if (step.clearance()) {
+                    live = WorkStep.clear(current.plan, step.pos(), actual);
+                } else if (!current.snapshot.ownsBlockState(step.pos(), actual, current.plan)) {
+                    if (current.plan.at(step.pos()) != null) {
+                        live = WorkStep.clear(current.plan, step.pos(), actual);
+                    } else {
+                        throw Wire.conflict("external_block_modified", "该位置方块已被外部修改，已停止自动拆除。");
+                    }
+                } else {
+                    live = new WorkStep(
+                            new BuildPlan.Target(current.plan.localPosition(step.pos()), step.pos(), actual, actual.getBlock().asItem()),
+                            actual, true);
+                }
+            }
             if (step.clearance() && current.plan.terrain() != null && actual.getBlock() != step.before().getBlock()) {
                 throw Wire.conflict("terrain_clearance_changed", "待清理方块已变，请检查现场后再继续。");
             }
@@ -1821,6 +2039,13 @@ final class ConstructionService {
             if (live != step) {
                 replaceNext(live);
                 step = live;
+            }
+            boolean soleStepBeforeReclose = current.cursor + 1 < current.steps.size()
+                    && RECLOSE_CLUSTER_ID.equals(current.steps.get(current.cursor + 1).stepContract().clusterId());
+            if (!step.remove() && current.stepStarted < 0 && !soleStepBeforeReclose
+                    && wouldSealOrBuryPending(step, false)) {
+                deferStep(step, "would_seal_neighbor");
+                return;
             }
             if (current.supply != null && !worker.hasSupply(step)) {
                 if (step.stepContract().deferOnShortage()
@@ -1841,10 +2066,24 @@ final class ConstructionService {
         }
         if (result == null) {
             if (level.getGameTime() - current.stepStarted >= PLACEMENT_LIMIT_TICKS) {
+                if (current.autonomous && current.planning.action() == null
+                        && !step.remove()
+                        && !RECLOSE_CLUSTER_ID.equals(step.stepContract().clusterId())
+                        && current.autoReopenedPositions.add(step.pos())
+                        && reopenAccess(step)) {
+                    current.stepStarted = -1;
+                    checkpoint();
+                    return;
+                }
                 rememberFailure(step, "placement_stalled", worker.routeEvidence(step.pos()));
                 pause("placement_stalled");
                 persist();
                 return;
+            }
+            if (!step.remove() && level.hasChunkAt(step.pos())
+                    && (current.supply == null || worker.hasSupply(step))
+                    && worker.canPlaceHere(step)) {
+                current.nextTick = level.getGameTime() + 1;
             }
             checkpoint();
             return;
@@ -1854,6 +2093,62 @@ final class ConstructionService {
             deferStep(step, result.reason());
             return;
         }
+        if (!recordStepOutcome(step, actual, result)) {
+            return;
+        }
+        if ("placed".equals(result.status()) && canAttemptStationaryBurst(step, wasMovingBeforeStep)) {
+            WorkStep burstStep = current.steps.get(current.cursor);
+            updateUpcomingWorkerTargets(burstStep);
+            BlockState burstActual = level.getBlockState(burstStep.pos());
+            current.stepStarted = level.getGameTime();
+            ConstructionWorker.Result burstResult = worker.act(burstStep, null);
+            if (burstResult == null) {
+                if (level.hasChunkAt(burstStep.pos())
+                        && (current.supply == null || worker.hasSupply(burstStep))
+                        && worker.canPlaceHere(burstStep)) {
+                    current.nextTick = level.getGameTime() + 1;
+                }
+                checkpoint();
+                return;
+            }
+            if (burstResult.status().equals("deferred")) {
+                rememberFailure(burstStep, burstResult.reason(), burstResult.evidence());
+                deferStep(burstStep, burstResult.reason());
+                return;
+            }
+            if (!recordStepOutcome(burstStep, burstActual, burstResult)) {
+                return;
+            }
+            current.nextTick = level.getGameTime() + 1;
+            checkpoint();
+            return;
+        }
+        if (current.cursor < current.steps.size()) {
+            scheduleAfter(step);
+        } else {
+            schedule();
+        }
+        checkpoint();
+    }
+
+    private void updateUpcomingWorkerTargets(WorkStep currentStep) {
+        if (currentStep.remove() || current == null) {
+            worker.setUpcomingTargets(List.of());
+            return;
+        }
+        BuildPhase phase = currentStep.stepContract().phase();
+        int limit = Math.min(current.steps.size(), current.cursor + 21);
+        List<BlockPos> upcoming = new ArrayList<>(Math.max(0, limit - current.cursor - 1));
+        for (int i = current.cursor + 1; i < limit; i++) {
+            WorkStep cand = current.steps.get(i);
+            if (!cand.remove() && cand.stepContract().phase() == phase) {
+                upcoming.add(cand.pos());
+            }
+        }
+        worker.setUpcomingTargets(upcoming);
+    }
+
+    private boolean recordStepOutcome(WorkStep step, BlockState actual, ConstructionWorker.Result result) {
         JsonObject record = step.json(result.status());
         record.addProperty("step", current.cursor);
         record.addProperty("tick", level.getGameTime());
@@ -1876,11 +2171,18 @@ final class ConstructionService {
                 current.needsScaffoldDirt = true;
                 worker.halt();
                 schedule();
+            } else if (current.autonomous && current.planning.action() == null
+                    && !step.remove()
+                    && "no_reachable_placement_stance".equals(result.reason())
+                    && !RECLOSE_CLUSTER_ID.equals(step.stepContract().clusterId())
+                    && current.autoReopenedPositions.add(step.pos())
+                    && reopenAccess(step)) {
+                current.stepStarted = -1;
             } else {
                 pause(result.reason());
             }
             persist();
-            return;
+            return false;
         }
         if (result.status().equals("placed") || result.status().equals("removed")) {
             current.snapshot.written(step);
@@ -1904,18 +2206,213 @@ final class ConstructionService {
             current.performance.span(BuildPerformance.Span.CLEARANCE, current.clearanceStarted);
             current.clearanceStarted = 0;
         }
-        if (current.cursor < current.steps.size()) {
-            scheduleAfter(step);
-        } else {
-            schedule();
+        return true;
+    }
+
+    private boolean canAttemptStationaryBurst(WorkStep previous, boolean wasMovingBeforeStep) {
+        if (previous.remove() || wasMovingBeforeStep || current.cancelling || current.state != State.RUNNING
+                || current.cursor >= current.steps.size() || hasActiveSupplySweep()
+                || current.supplyChoice != null || current.needsScaffoldDirt
+                || SCAFFOLD_DESCENT.equals(current.approach)) {
+            return false;
         }
-        checkpoint();
+        if (current.supply != null && current.supply.phase.equals("preparing")) {
+            return false;
+        }
+        var action = current.planning.action();
+        if (action != null && current.cursor >= action.end()) {
+            return false;
+        }
+        JsonObject workerStatus = worker.status();
+        if (workerStatus != null && workerStatus.has("moving") && workerStatus.get("moving").getAsBoolean()) {
+            return false;
+        }
+        if (!current.scaffolds.isEmpty() && !"working".equals(worker.activity())) {
+            return false;
+        }
+        preferReachablePlacement();
+        WorkStep nextStep = current.steps.get(current.cursor);
+        if (nextStep.remove()
+                || nextStep.stepContract().phase() != previous.stepContract().phase()
+                || nextStep.target().paired() || nextStep.target().upper()
+                || nextStep.target().potPlant() != net.minecraft.world.item.Items.AIR
+                || nextStep.after().getBlock() instanceof DoorBlock
+                || nextStep.after().getBlock() instanceof FallingBlock
+                || RECLOSE_CLUSTER_ID.equals(nextStep.stepContract().clusterId())
+                || !level.hasChunkAt(nextStep.pos())
+                || !site.canWorkAt(level, nextStep.pos())
+                || current.scaffolds.containsKey(nextStep.pos())
+                || !level.getBlockState(nextStep.pos()).isAir()
+                || (current.supply != null && !worker.hasSupply(nextStep))) {
+            return false;
+        }
+        if (!nextStep.after().getCollisionShape(level, nextStep.pos()).isEmpty()
+                && !current.scaffolds.isEmpty()
+                && findColumnScaffoldBelow(nextStep.pos()) != null) {
+            return false;
+        }
+        if (!worker.canPlaceHere(nextStep) || wouldSealOrBuryPending(nextStep, false)) {
+            return false;
+        }
+        try {
+            requireSafeMutation(nextStep, air(), Set.of());
+            return true;
+        } catch (Wire.Problem blocked) {
+            return false;
+        }
     }
 
     private boolean installedDoorMatches(WorkStep step, BlockState actual) {
         return step.target().replica() && actual.getBlock() instanceof DoorBlock
                 && current.snapshot.owns(step.target().upper() ? step.pos().below() : step.pos())
                 && ProjectBlocks.alignDoorOpen(actual, step.after()) == step.after();
+    }
+
+    private boolean isTopHungPendant(WorkStep step) {
+        return !step.remove() && !hasNonScaffoldPlacementSupport(step)
+                && current.plan.at(step.pos().above()) != null;
+    }
+
+    private boolean hasNonScaffoldPlacementSupport(WorkStep step) {
+        BlockPos pos = step.pos();
+        for (Direction dir : Direction.values()) {
+            BlockPos nb = pos.relative(dir);
+            if (current.scaffolds.containsKey(nb) || !level.hasChunkAt(nb)) {
+                continue;
+            }
+            BlockState s = level.getBlockState(nb);
+            if (!s.isAir() && !Clearance.managed(s) && s.getFluidState().isEmpty()
+                    && !s.getCollisionShape(level, nb).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static final String RECLOSE_CLUSTER_ID = "__reclose_access__";
+
+    private static long xzColumnKey(BlockPos pos) {
+        return (((long) pos.getX()) << 32) ^ (pos.getZ() & 0xffffffffL);
+    }
+
+    static List<WorkStep> selectColocatedReopenCandidates(List<WorkStep> steps, int cursor, int maxScan, int maxCount,
+                                                          BuildPhase anchorPhase,
+                                                          java.util.function.Predicate<WorkStep> isTopHungPendant,
+                                                          java.util.function.Predicate<WorkStep> eligible) {
+        List<WorkStep> selected = new ArrayList<>();
+        Map<Long, Integer> minUnsplicedY = new HashMap<>();
+        int scanLimit = Math.min(steps.size(), cursor + maxScan);
+        for (int i = cursor + 1; i < scanLimit && selected.size() < maxCount; i++) {
+            WorkStep cand = steps.get(i);
+            if (RECLOSE_CLUSTER_ID.equals(cand.stepContract().clusterId())) {
+                break;
+            }
+            if (cand.remove()) {
+                continue;
+            }
+            long col = xzColumnKey(cand.pos());
+            int y = cand.pos().getY();
+            Integer blockedBelowY = minUnsplicedY.get(col);
+            boolean samePhase = cand.stepContract().phase() == anchorPhase;
+            boolean columnBlocked = !isTopHungPendant.test(cand) && blockedBelowY != null && blockedBelowY < y;
+            if (samePhase && !columnBlocked && eligible.test(cand)) {
+                selected.add(cand);
+            } else {
+                minUnsplicedY.merge(col, y, Math::min);
+            }
+        }
+        return selected;
+    }
+
+    static List<Integer> selectDeferredReopenCandidateIndices(List<WorkStep> steps, int cursor, int end,
+                                                              BuildPhase anchorPhase,
+                                                              Set<BlockPos> alreadyReopened,
+                                                              java.util.function.Predicate<WorkStep> isTopHungPendant) {
+        List<Integer> candidates = new ArrayList<>();
+        if (cursor < 0 || cursor >= steps.size()) {
+            return candidates;
+        }
+        Map<Long, Integer> minPendingY = new HashMap<>();
+        WorkStep head = steps.get(cursor);
+        if (!head.remove()) {
+            minPendingY.put(xzColumnKey(head.pos()), head.pos().getY());
+        }
+        int limit = Math.min(steps.size(), end);
+        for (int candIdx = cursor + 1; candIdx < limit; candIdx++) {
+            WorkStep cand = steps.get(candIdx);
+            if (RECLOSE_CLUSTER_ID.equals(cand.stepContract().clusterId())) {
+                break;
+            }
+            if (cand.remove()) {
+                continue;
+            }
+            long col = xzColumnKey(cand.pos());
+            int y = cand.pos().getY();
+            Integer earlierY = minPendingY.get(col);
+            boolean columnBlocked = !isTopHungPendant.test(cand) && earlierY != null && earlierY < y;
+            if (cand.stepContract().phase() == anchorPhase
+                    && !alreadyReopened.contains(cand.pos())
+                    && !columnBlocked) {
+                candidates.add(candIdx);
+            }
+            minPendingY.merge(col, y, Math::min);
+        }
+        return candidates;
+    }
+
+    private Map<SimPos, Integer> syncPendingPlacementCounts() {
+        if (current.steps != cachedPendingStepsRef || cachedPendingCursor < 0
+                || current.cursor < cachedPendingCursor || current.cursor - cachedPendingCursor > 64) {
+            cachedPendingCounts.clear();
+            for (int i = current.cursor; i < current.steps.size(); i++) {
+                WorkStep step = current.steps.get(i);
+                if (!step.remove() && !RECLOSE_CLUSTER_ID.equals(step.stepContract().clusterId())) {
+                    cachedPendingCounts.merge(FakePlayersWorker.toSimPos(step.pos()), 1, Integer::sum);
+                }
+            }
+            cachedPendingStepsRef = current.steps;
+            cachedPendingCursor = current.cursor;
+        } else {
+            while (cachedPendingCursor < current.cursor) {
+                WorkStep step = current.steps.get(cachedPendingCursor++);
+                if (!step.remove() && !RECLOSE_CLUSTER_ID.equals(step.stepContract().clusterId())) {
+                    cachedPendingCounts.computeIfPresent(FakePlayersWorker.toSimPos(step.pos()),
+                            (pos, count) -> count == 1 ? null : count - 1);
+                }
+            }
+        }
+        return cachedPendingCounts;
+    }
+
+    private boolean wouldSealOrBuryPending(WorkStep candidate, boolean forbidBelow) {
+        if (candidate.remove()
+                || RECLOSE_CLUSTER_ID.equals(candidate.stepContract().clusterId())
+                || !(worker instanceof FakePlayersWorker fpWorker)) {
+            return false;
+        }
+        Map<SimPos, Integer> pending = syncPendingPlacementCounts();
+        SimPos candSimPos = FakePlayersWorker.toSimPos(candidate.pos());
+        if (candidate.after().getBlock() instanceof net.minecraft.world.level.block.TrapDoorBlock
+                && candidate.after().hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN)
+                && Boolean.TRUE.equals(candidate.after().getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN))
+                && pending.containsKey(candSimPos.above())) {
+            BuildPlan.Target aboveTarget = current.plan.at(candidate.pos().above());
+            if (aboveTarget != null
+                    && aboveTarget.state().getBlock() instanceof net.minecraft.world.level.block.TrapDoorBlock
+                    && aboveTarget.state().hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN)
+                    && Boolean.TRUE.equals(aboveTarget.state().getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN))) {
+                return true;
+            }
+        }
+        boolean isFurnishing = candidate.stepContract().phase() == BuildPhase.FURNISHING;
+        return SimConstructionSafety.wouldSealOrBuryUnplacedNeighbor(
+                fpWorker.voxelView(),
+                candSimPos,
+                FakePlayersWorker.toSimBlockState(candidate.after()),
+                sp -> !sp.equals(candSimPos) && pending.containsKey(sp),
+                forbidBelow,
+                isFurnishing
+        );
     }
 
     private void preferReachablePlacement() {
@@ -1925,17 +2422,24 @@ final class ConstructionService {
             return;
         }
         WorkStep first = current.steps.get(current.cursor);
+        if (RECLOSE_CLUSTER_ID.equals(first.stepContract().clusterId())) {
+            return;
+        }
         boolean clustered = first.stepContract().clusterId() != null;
         if (!clustered && (current.plan.terrain() == null || !brainGroup)) {
             return;
         }
+        Vec3 workerPos = worker.position();
         if (first.remove() || first.target().paired() || first.target().upper() || first.target().light()
-                || worker.position() == null || worker.canPlaceHere(first)) {
+                || workerPos == null || worker.canPlaceHere(first)) {
             return;
         }
-        int maxLookahead = brainGroup ? Math.min(action.end(), current.cursor + 96)
-                : Math.min(current.steps.size(), current.cursor + 32);
-        for (int i = current.cursor + 1; i < maxLookahead; i++) {
+        BlockPos workerBlock = BlockPos.containing(workerPos);
+        int lookahead = clustered ? 128 : 96;
+        int end = brainGroup ? action.end() : current.steps.size();
+        int maxLookahead = Math.min(end, current.cursor + lookahead);
+        int i = current.cursor + 1;
+        for (; i < maxLookahead; i++) {
             WorkStep step = current.steps.get(i);
             if (step.remove() || step.target().light()) {
                 break;
@@ -1948,21 +2452,81 @@ final class ConstructionService {
             } else if (step.pos().getY() != first.pos().getY()) {
                 break;
             }
-            if ((!clustered && step.after() != first.after()) || step.target().paired() || step.target().upper()
-                    || current.scaffolds.containsKey(step.pos())
-                    || !site.canWorkAt(level, step.pos()) || !level.getBlockState(step.pos()).isAir()
-                    || !BlockPos.containing(worker.position()).closerThan(step.pos(), 5)
-                    || (current.supply != null && !worker.hasSupply(step))
-                    || !worker.canPlaceHere(step)) {
-                continue;
+            if ((clustered || matches(step.after(), first.after())) && workerBlock.closerThan(step.pos(), 5)
+                    && coReachablePlacement(workerBlock, first, step)) {
+                prioritizeReachablePlacement(i, "reachable_placement_prioritized");
+                return;
             }
-            // Finish visible placements in the current 5x4x5 reach cluster before stepping away.
-            List<WorkStep> queue = new ArrayList<>(current.steps);
-            queue.add(current.cursor, queue.remove(i));
-            current.steps = List.copyOf(queue);
-            current.performance.event("reachable_placement_prioritized");
+        }
+        if (!clustered) {
             return;
         }
+        for (; i < maxLookahead; i++) {
+            WorkStep step = current.steps.get(i);
+            if (step.remove() || step.target().light()
+                    || step.stepContract().phase() != first.stepContract().phase()
+                    || RECLOSE_CLUSTER_ID.equals(step.stepContract().clusterId())) {
+                break;
+            }
+            if (coReachablePlacement(workerBlock, first, step)) {
+                prioritizeReachablePlacement(i, "reachable_placement_prioritized");
+                return;
+            }
+        }
+        if (worker instanceof FakePlayersWorker fpWorker && !fpWorker.hasDirectDeckStance(first)) {
+            int bestIdx = -1;
+            double bestDeckDist = Double.POSITIVE_INFINITY;
+            for (i = current.cursor + 1; i < maxLookahead; i++) {
+                WorkStep step = current.steps.get(i);
+                if (step.remove() || step.target().light()
+                        || step.stepContract().phase() != first.stepContract().phase()
+                        || !first.stepContract().clusterId().equals(step.stepContract().clusterId())) {
+                    break;
+                }
+                if (step.pos().getY() > first.pos().getY()
+                        || step.target().paired() || step.target().upper()
+                        || current.scaffolds.containsKey(step.pos())
+                        || !site.canWorkAt(level, step.pos()) || !level.getBlockState(step.pos()).isAir()
+                        || (current.supply != null && !worker.hasSupply(step))
+                        || wouldSealOrBuryPending(step, true)) {
+                    continue;
+                }
+                double deckDist = fpWorker.directDeckDistance(step, 14.0);
+                if (deckDist < bestDeckDist) {
+                    bestDeckDist = deckDist;
+                    bestIdx = i;
+                    if (deckDist <= 2.5) {
+                        break;
+                    }
+                }
+            }
+            if (bestIdx > current.cursor) {
+                prioritizeReachablePlacement(bestIdx, "deck_reachable_prioritized");
+                return;
+            }
+        }
+    }
+
+    private boolean coReachablePlacement(BlockPos workerBlock, WorkStep first, WorkStep step) {
+        return workerBlock.closerThan(step.pos(), 7)
+                && !step.target().paired() && !step.target().upper()
+                && !exceedsDeferredYWindow(first, step)
+                && !current.scaffolds.containsKey(step.pos())
+                && site.canWorkAt(level, step.pos()) && level.getBlockState(step.pos()).isAir()
+                && (current.supply == null || worker.hasSupply(step))
+                && worker.canPlaceHere(step) && !wouldSealOrBuryPending(step, true);
+    }
+
+    private void prioritizeReachablePlacement(int index, String event) {
+        List<WorkStep> previous = current.steps;
+        List<WorkStep> queue = new ArrayList<>(previous);
+        queue.add(current.cursor, queue.remove(index));
+        current.steps = List.copyOf(queue);
+        // This permutation preserves the pending counts and all indices before the current cursor.
+        if (cachedPendingStepsRef == previous && cachedPendingCursor <= current.cursor) {
+            cachedPendingStepsRef = current.steps;
+        }
+        current.performance.event(event);
     }
 
     static boolean matches(BlockState actual, BlockState wanted) {
@@ -2002,35 +2566,159 @@ final class ConstructionService {
         current.snapshot.track(List.of(step));
     }
 
+    private static boolean exceedsDeferredYWindow(WorkStep deferredStep, WorkStep pending) {
+        int baseY = deferredStep.pos().getY();
+        int candY = pending.pos().getY();
+        return switch (deferredStep.stepContract().phase()) {
+            case ROOF -> candY > baseY;
+            case FURNISHING -> Math.abs(candY - baseY) > 3;
+            case FOUNDATION_STAIRS, STRUCTURE -> candY > baseY + 1;
+        };
+    }
+
     private void deferStep(WorkStep step, String reason) {
         current.planning.invalidate("worker_reordering");
         current.performance.event("deferred_step");
         List<WorkStep> early = new ArrayList<>(current.steps.subList(0, current.cursor));
         List<WorkStep> delayed = new ArrayList<>();
         List<WorkStep> above = new ArrayList<>();
-        // Preserve phase ordering first, then finish lower placement layers before upper ones.
+        // Preserve phase ordering, paired door atomicity, and contiguous intra-phase Y windows.
         ConstructionPlanning.Action action = current.planning.action();
-        int end = action == null ? current.steps.size() : action.end();
+        int rawEnd = action == null ? current.steps.size() : action.end();
+        int end = rawEnd;
+        boolean hasOpenRecloseBarrier = false;
+        for (int idx = current.cursor; idx < rawEnd; idx++) {
+            if (RECLOSE_CLUSTER_ID.equals(current.steps.get(idx).stepContract().clusterId())) {
+                end = idx;
+                hasOpenRecloseBarrier = true;
+                break;
+            }
+        }
         boolean phased = !step.stepContract().isDefault();
+        boolean pairedMove = !step.remove() && (step.target().paired() || step.target().upper());
+        BlockPos lowerDoorPos = pairedMove ? (step.target().upper() ? step.pos().below() : step.pos()) : null;
+        BlockPos upperDoorPos = pairedMove ? lowerDoorPos.above() : null;
+        WorkStep delayedLower = null;
+        WorkStep delayedUpper = null;
+        boolean topHungPendant = isTopHungPendant(step);
         for (WorkStep pending : current.steps.subList(current.cursor, end)) {
-            if (pending.pos().equals(step.pos())) {
+            if (pairedMove && !pending.remove()
+                    && (pending.pos().equals(lowerDoorPos) || pending.pos().equals(upperDoorPos))) {
+                if (pending.pos().equals(lowerDoorPos)) {
+                    delayedLower = pending;
+                } else {
+                    delayedUpper = pending;
+                }
+            } else if (pending.pos().equals(step.pos())) {
                 delayed.add(pending);
             } else if (!step.remove() && !pending.remove()
-                    && (phased
-                        ? pending.stepContract().phase().ordinal() > step.stepContract().phase().ordinal()
+                    && ((!topHungPendant && pending.pos().getX() == step.pos().getX()
+                            && pending.pos().getZ() == step.pos().getZ()
+                            && pending.pos().getY() > step.pos().getY())
+                        || (phased
+                        ? (pending.stepContract().phase().ordinal() > step.stepContract().phase().ordinal()
+                            || (pending.stepContract().phase() == step.stepContract().phase()
+                                && (topHungPendant
+                                    ? pending.pos().getY() > step.pos().getY() + 5
+                                    : exceedsDeferredYWindow(step, pending))))
                         : (pending.target().light() && !step.target().light()
-                           || pending.target().light() == step.target().light() && pending.pos().getY() > step.pos().getY()))) {
+                           || pending.target().light() == step.target().light() && pending.pos().getY() > step.pos().getY())))) {
                 above.add(pending);
             } else {
                 early.add(pending);
             }
         }
+        if (delayedLower != null) {
+            delayed.add(delayedLower);
+        }
+        if (delayedUpper != null) {
+            delayed.add(delayedUpper);
+        }
         early.addAll(delayed);
         early.addAll(above);
         current.deferred++;
-        int band = early.size() - current.cursor - above.size();
-        if (current.deferred >= 4 * band || current.stepStarted >= 0
-                && level.getGameTime() - current.stepStarted >= PLACEMENT_LIMIT_TICKS) {
+        int band = Math.max(1, early.size() - current.cursor - above.size());
+        int baseDeferLimit = "waiting_for_space".equals(reason) ? Math.max(12, 4 * band) : 4 * band;
+        int deferLimit = hasOpenRecloseBarrier ? Math.max(8, baseDeferLimit) : baseDeferLimit;
+        boolean timedOut = current.stepStarted >= 0
+                && level.getGameTime() - current.stepStarted >= PLACEMENT_LIMIT_TICKS;
+        if (hasOpenRecloseBarrier && worker instanceof FakePlayersWorker fpWorker) {
+            fpWorker.clearBlockedScaffoldBases(step.pos());
+        }
+        if (current.deferred >= deferLimit || timedOut) {
+            if (hasOpenRecloseBarrier
+                    && current.planning.action() == null
+                    && !step.remove()
+                    && !RECLOSE_CLUSTER_ID.equals(step.stepContract().clusterId())
+                    && !current.autoReopenedPositions.contains(step.pos())) {
+                int recloseEnd = end;
+                while (recloseEnd < rawEnd
+                        && RECLOSE_CLUSTER_ID.equals(current.steps.get(recloseEnd).stepContract().clusterId())) {
+                    recloseEnd++;
+                }
+                List<WorkStep> evicted = new ArrayList<>(current.steps.size());
+                evicted.addAll(current.steps.subList(0, current.cursor));
+                List<WorkStep> moved = new ArrayList<>();
+                for (int idx = current.cursor; idx < end; idx++) {
+                    WorkStep cand = current.steps.get(idx);
+                    if (cand.pos().equals(step.pos())
+                            || (!cand.remove() && !topHungPendant
+                                && cand.pos().getX() == step.pos().getX()
+                                && cand.pos().getZ() == step.pos().getZ()
+                                && cand.pos().getY() > step.pos().getY())) {
+                        moved.add(cand);
+                    } else {
+                        evicted.add(cand);
+                    }
+                }
+                evicted.addAll(current.steps.subList(end, recloseEnd));
+                evicted.addAll(moved);
+                evicted.addAll(current.steps.subList(recloseEnd, current.steps.size()));
+                current.steps = List.copyOf(evicted);
+                current.deferred = 0;
+                current.stepStarted = -1;
+                current.approach = null;
+                worker.halt();
+                schedule();
+                checkpoint();
+                return;
+            }
+            if (!hasOpenRecloseBarrier
+                    && (current.autonomous || current.plan.sourceProject() != null)
+                    && current.planning.action() == null) {
+                if (!step.remove()
+                        && !RECLOSE_CLUSTER_ID.equals(step.stepContract().clusterId())
+                        && current.autoReopenedPositions.add(step.pos())
+                        && reopenAccess(step)) {
+                    current.stepStarted = -1;
+                    return;
+                }
+                List<Integer> candIndices = selectDeferredReopenCandidateIndices(
+                        current.steps, current.cursor, end, step.stepContract().phase(),
+                        current.autoReopenedPositions, this::isTopHungPendant);
+                for (int candIdx : candIndices) {
+                    WorkStep cand = current.steps.get(candIdx);
+                    if (current.autoReopenedPositions.add(cand.pos())) {
+                        List<WorkStep> beforeAttempt = current.steps;
+                        List<WorkStep> rotated = new ArrayList<>(beforeAttempt);
+                        rotated.remove(candIdx);
+                        rotated.add(current.cursor, cand);
+                        current.steps = List.copyOf(rotated);
+                        boolean reopened = false;
+                        try {
+                            reopened = reopenAccess(cand);
+                        } finally {
+                            if (!reopened) {
+                                current.steps = beforeAttempt;
+                            }
+                        }
+                        if (reopened) {
+                            current.stepStarted = -1;
+                            return;
+                        }
+                    }
+                }
+            }
             pause(reason);
             persist();
             return;
@@ -2038,7 +2726,7 @@ final class ConstructionService {
         early.addAll(current.steps.subList(end, current.steps.size()));
         current.steps = List.copyOf(early);
         current.approach = null;
-        current.nextTick = level.getGameTime() + (current.deferred % band == 0 ? 30 : ACTION_INTERVAL_TICKS);
+        current.nextTick = level.getGameTime() + (current.deferred % band == 0 ? 10 : ACTION_INTERVAL_TICKS);
         checkpoint();
     }
 
@@ -2051,34 +2739,126 @@ final class ConstructionService {
         }
     }
 
+    private BlockPos findColumnScaffoldBelow(BlockPos target) {
+        for (int dy = 1; dy <= 5; dy++) {
+            BlockPos below = target.below(dy);
+            if (!level.isInWorldBounds(below) || !level.hasChunkAt(below)) {
+                return null;
+            }
+            if (current.scaffolds.containsKey(below)) {
+                return below;
+            }
+            BlockState s = level.getBlockState(below);
+            if (!s.isAir() && !s.getCollisionShape(level, below).isEmpty()) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isFragileNonRecoverableBlock(BlockState state) {
+        if (state == null || state.isAir() || state.getBlock() instanceof DoorBlock
+                || state.getBlock() instanceof FallingBlock) {
+            return true;
+        }
+        var key = ForgeRegistries.BLOCKS.getKey(state.getBlock());
+        String path = key != null ? key.getPath() : "";
+        return path.contains("glass") || path.endsWith("_pane") || path.contains("ice") || path.contains("leaves");
+    }
+
     private boolean reopenAccess(WorkStep step) {
         if (step.remove() || current.plan.localized()) {
             return false;
         }
+        if (reopenIndoorSoffitCorridor(step)) {
+            return true;
+        }
         List<WorkStep> removals = new ArrayList<>();
         List<WorkStep> replacements = new ArrayList<>();
-        for (BlockPos pos = step.pos().above(); site.canWorkAt(level, pos); pos = pos.above()) {
+        boolean startedSolid = false;
+        for (int dy = 1; dy <= 5; dy++) {
+            BlockPos pos = step.pos().above(dy);
+            if (!site.canWorkAt(level, pos)) {
+                removals.clear();
+                replacements.clear();
+                break;
+            }
             BuildPlan.Target cover = current.plan.at(pos);
             BlockState state = level.getBlockState(pos);
             if (state.isAir()) {
-                break;
+                if (startedSolid) {
+                    break;
+                }
+                continue;
             }
-            if (cover == null || !current.snapshot.owns(pos) || !matches(state, cover.state())) {
-                return false;
+            startedSolid = true;
+            if (cover == null || !current.snapshot.ownsBlockState(pos, state, current.plan) || !matches(state, cover.state())
+                    || isFragileNonRecoverableBlock(state)) {
+                removals.clear();
+                replacements.clear();
+                break;
             }
             WorkStep remove = new WorkStep(cover, state, true);
             try {
                 requireSafeMutation(remove, state, Set.of());
             } catch (Wire.Problem risk) {
-                return false;
+                removals.clear();
+                replacements.clear();
+                break;
             }
             removals.add(remove);
-            replacements.add(new WorkStep(cover, AIR, false));
+            replacements.add(new WorkStep(cover, air(), false, false,
+                    new StepContract(step.stepContract().phase(), RECLOSE_CLUSTER_ID, false)));
+        }
+        if (removals.size() > 3) {
+            removals.clear();
+            replacements.clear();
+        }
+        if (!removals.isEmpty()) {
+            java.util.Collections.reverse(removals);
+            if (worker instanceof FakePlayersWorker fpWorker) {
+                List<SimPos> breakOrder = removals.stream().map(ws -> FakePlayersWorker.toSimPos(ws.pos())).toList();
+                if (!canAchieveAndRecloseReopen(fpWorker, breakOrder, step)) {
+                    removals.clear();
+                    replacements.clear();
+                }
+            }
+        }
+        if (removals.isEmpty()) {
+            outerSideLoop:
+            for (BlockPos basePos : List.of(step.pos(), step.pos().above())) {
+                for (Direction side : Direction.Plane.HORIZONTAL) {
+                    BlockPos adj = basePos.relative(side);
+                    if (adj.equals(step.pos()) || !site.canWorkAt(level, adj) || !hasOpenNeighborExcluding(adj, step.pos())) {
+                        continue;
+                    }
+                    BuildPlan.Target cover = current.plan.at(adj);
+                    BlockState state = level.getBlockState(adj);
+                    if (cover == null || !current.snapshot.ownsBlockState(adj, state, current.plan) || !matches(state, cover.state())
+                            || isFragileNonRecoverableBlock(state)
+                            || level.getBlockState(adj.above()).getBlock() instanceof FallingBlock) {
+                        continue;
+                    }
+                    WorkStep remove = new WorkStep(cover, state, true);
+                    try {
+                        requireSafeMutation(remove, state, Set.of());
+                    } catch (Wire.Problem risk) {
+                        continue;
+                    }
+                    if (worker instanceof FakePlayersWorker fpWorker
+                            && !canAchieveAndRecloseReopen(fpWorker, List.of(FakePlayersWorker.toSimPos(adj)), step)) {
+                        continue;
+                    }
+                    removals.add(remove);
+                    replacements.add(new WorkStep(cover, air(), false, false,
+                            new StepContract(step.stepContract().phase(), RECLOSE_CLUSTER_ID, false)));
+                    break outerSideLoop;
+                }
+            }
         }
         if (removals.isEmpty()) {
             return false;
         }
-        java.util.Collections.reverse(removals);
         List<WorkStep> queue = new ArrayList<>(current.steps.subList(0, current.cursor));
         queue.addAll(removals);
         queue.add(step);
@@ -2088,12 +2868,309 @@ final class ConstructionService {
                 queue.add(pending);
             }
         }
+        current.planning.invalidate("access_reopened");
         current.steps = List.copyOf(queue);
         current.deferred = 0;
         worker.halt();
         schedule();
         checkpoint();
         return true;
+    }
+
+    private boolean hasOpenNeighborExcluding(BlockPos pos, BlockPos excluded) {
+        for (Direction d : Direction.values()) {
+            BlockPos nb = pos.relative(d);
+            if (nb.equals(excluded)) {
+                continue;
+            }
+            if (!level.isInWorldBounds(nb) || !level.hasChunkAt(nb)) {
+                continue;
+            }
+            BlockState st = level.getBlockState(nb);
+            if (st.isAir() || st.getCollisionShape(level, nb).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canAchieveAndRecloseReopen(FakePlayersWorker fpWorker, List<SimPos> breakOrder, WorkStep step) {
+        VoxelWorldView baseView = fpWorker.voxelView();
+        VoxelWorldView openedView = SimConstructionSafety.withClearedCells(baseView, new HashSet<>(breakOrder));
+        SimPos targetPos = FakePlayersWorker.toSimPos(step.pos());
+        SimBlockState desired = FakePlayersWorker.toSimBlockState(step.after());
+        int minY = site.area().min().getY();
+        int maxY = site.area().max().getY();
+        if (!VoxelReach.canSurviveAt(openedView, targetPos, desired)
+                || !SimConstructionSafety.hasStandOrScaffoldPlacementAim(
+                        openedView, targetPos, desired, step.target().replica(), minY, maxY)) {
+            return false;
+        }
+        return SimConstructionSafety.canRecloseBreakOrder(
+                baseView,
+                breakOrder,
+                sp -> {
+                    BuildPlan.Target ct = current.plan.at(FakePlayersWorker.toBlockPos(sp));
+                    return ct != null ? FakePlayersWorker.toSimBlockState(ct.state()) : null;
+                },
+                targetPos,
+                desired,
+                minY,
+                maxY
+        );
+    }
+
+    private boolean isRecoverableSoffitCell(BlockPos pos) {
+        if (!site.canWorkAt(level, pos)) {
+            return false;
+        }
+        BlockState state = level.getBlockState(pos);
+        if (state.isAir() || state.getCollisionShape(level, pos).isEmpty()) {
+            return true;
+        }
+        BuildPlan.Target cover = current.plan.at(pos);
+        if (cover == null || !current.snapshot.ownsBlockState(pos, state, current.plan) || !matches(state, cover.state())
+                || isFragileNonRecoverableBlock(state)
+                || level.getBlockState(pos.above()).getBlock() instanceof FallingBlock) {
+            return false;
+        }
+        try {
+            requireSafeMutation(new WorkStep(cover, state, true), state, Set.of());
+            return true;
+        } catch (Wire.Problem risk) {
+            return false;
+        }
+    }
+
+    private boolean isSoffitTraversableFloorFeet(VoxelWorldView view, SimPos feet) {
+        if (!view.canTravelAt(feet) || !view.canTravelAt(feet.above()) || !view.inBounds(feet.below())) {
+            return false;
+        }
+        if (!view.hasWalkableFloor(view.getBlock(feet.below())) || !view.isPassable(feet)) {
+            return false;
+        }
+        return isRecoverableSoffitCell(FakePlayersWorker.toBlockPos(feet.above()));
+    }
+
+    private boolean reopenIndoorSoffitCorridor(WorkStep step) {
+        if (!(worker instanceof FakePlayersWorker fpWorker) || fpWorker.position() == null) {
+            return false;
+        }
+        final int maxSoffitTrail = 32;
+        VoxelWorldView view = fpWorker.voxelView();
+        SimPos targetPos = FakePlayersWorker.toSimPos(step.pos());
+        SimPos workerFeet = FakePlayersWorker.toSimPos(fpWorker.stanceFeetPos());
+        SimPos spawnFeet = FakePlayersWorker.toSimPos(site.spawn());
+
+        List<Integer> candidateFeetYs = new ArrayList<>(2);
+        candidateFeetYs.add(targetPos.y());
+        if (view.inBounds(targetPos.below()) && !view.getBlock(targetPos.below()).isAir()) {
+            candidateFeetYs.add(targetPos.y() - 1);
+        }
+
+        for (int feetY : candidateFeetYs) {
+            SimPos goalNeighbor = null;
+            List<SimPos> corridorInward = null;
+
+            record Node(SimPos feet, List<SimPos> trail) {}
+            java.util.ArrayDeque<Node> q = new java.util.ArrayDeque<>();
+            Set<Long> seen = new HashSet<>();
+            SimBlockState desiredSim = FakePlayersWorker.toSimBlockState(step.after());
+            for (SimFace side : SimFace.HORIZONTAL) {
+                SimPos adj = new SimPos(targetPos.x() + side.stepX(), feetY, targetPos.z() + side.stepZ());
+                if (adj.equals(targetPos) || !isSoffitTraversableFloorFeet(view, adj)) {
+                    continue;
+                }
+                VoxelWorldView seedOpened = SimConstructionSafety.withClearedCells(view, Set.of(
+                        adj.above(),
+                        adj.relative(SimFace.NORTH).above(),
+                        adj.relative(SimFace.SOUTH).above(),
+                        adj.relative(SimFace.WEST).above(),
+                        adj.relative(SimFace.EAST).above()
+                ));
+                if (VoxelReach.choosePlacementAim(seedOpened, targetPos, desiredSim, step.target().replica(), adj) == null) {
+                    continue;
+                }
+                seen.add(adj.asLong());
+                List<SimPos> init = new ArrayList<>();
+                init.add(adj);
+                q.add(new Node(adj, init));
+            }
+
+            while (!q.isEmpty() && corridorInward == null) {
+                Node cur = q.removeFirst();
+                if (cur.trail.size() > maxSoffitTrail) {
+                    continue;
+                }
+                for (SimFace dir : SimFace.HORIZONTAL) {
+                    SimPos flatNext = cur.feet.relative(dir);
+                    SimPos downNext = flatNext.below();
+                    SimPos upNext = flatNext.above();
+                    for (int variant = 0; variant < 3; variant++) {
+                        SimPos next = variant == 0 ? flatNext : (variant == 1 ? downNext : upNext);
+                        if (next.equals(targetPos)) {
+                            continue;
+                        }
+                        if (variant == 1 && !isRecoverableSoffitCell(FakePlayersWorker.toBlockPos(next.above(2)))) {
+                            continue;
+                        }
+                        if (variant == 2 && !isRecoverableSoffitCell(FakePlayersWorker.toBlockPos(cur.feet.above(2)))) {
+                            continue;
+                        }
+                        if (view.canStand(next)
+                                && (next.equals(workerFeet)
+                                || VoxelPathfinder.findPath(view, workerFeet, next, VoxelPathfinder.MAX_STEPS).reachable()
+                                || (view.canStand(spawnFeet)
+                                    && VoxelPathfinder.findPath(view, spawnFeet, next, VoxelPathfinder.MAX_STEPS).reachable()))) {
+                            goalNeighbor = next;
+                            List<SimPos> inward = new ArrayList<>(cur.trail);
+                            java.util.Collections.reverse(inward);
+                            corridorInward = inward;
+                            break;
+                        }
+                        if (cur.trail.size() < maxSoffitTrail && seen.add(next.asLong())
+                                && isSoffitTraversableFloorFeet(view, next)) {
+                            List<SimPos> nextTrail = new ArrayList<>(cur.trail);
+                            nextTrail.add(next);
+                            q.add(new Node(next, nextTrail));
+                        }
+                    }
+                    if (corridorInward != null) {
+                        break;
+                    }
+                }
+            }
+
+            if (corridorInward == null || goalNeighbor == null) {
+                continue;
+            }
+
+            Set<BlockPos> orderedToOpen = new LinkedHashSet<>();
+            SimPos curStance = goalNeighbor;
+            for (SimPos nextFeet : corridorInward) {
+                if (nextFeet.y() > curStance.y()) {
+                    BlockPos stepUpHead = FakePlayersWorker.toBlockPos(curStance.above(2));
+                    if (!level.getBlockState(stepUpHead).isAir()) {
+                        orderedToOpen.add(stepUpHead);
+                    }
+                } else if (nextFeet.y() < curStance.y()) {
+                    BlockPos stepDownHead = FakePlayersWorker.toBlockPos(nextFeet.above(2));
+                    if (!level.getBlockState(stepDownHead).isAir()) {
+                        orderedToOpen.add(stepDownHead);
+                    }
+                }
+                BlockPos headPos = FakePlayersWorker.toBlockPos(nextFeet.above());
+                if (!level.getBlockState(headPos).isAir()) {
+                    orderedToOpen.add(headPos);
+                }
+                curStance = nextFeet;
+            }
+            if (orderedToOpen.isEmpty()) {
+                continue;
+            }
+
+            List<WorkStep> inwardRemovals = new ArrayList<>(orderedToOpen.size());
+            List<BlockPos> openList = new ArrayList<>(orderedToOpen);
+            for (BlockPos p : openList) {
+                BuildPlan.Target cover = current.plan.at(p);
+                BlockState state = level.getBlockState(p);
+                if (cover == null) {
+                    inwardRemovals.clear();
+                    break;
+                }
+                inwardRemovals.add(new WorkStep(cover, state, true));
+            }
+            if (inwardRemovals.isEmpty()) {
+                continue;
+            }
+            List<SimPos> simOpenOrder = openList.stream().map(FakePlayersWorker::toSimPos).toList();
+            VoxelWorldView openedCorridorView = SimConstructionSafety.withClearedCells(view, new HashSet<>(simOpenOrder));
+            SimPos innerStance = corridorInward.get(corridorInward.size() - 1);
+            if (!VoxelReach.canSurviveAt(openedCorridorView, targetPos, desiredSim)
+                    || VoxelReach.choosePlacementAim(openedCorridorView, targetPos, desiredSim,
+                            step.target().replica(), innerStance) == null
+                    || !SimConstructionSafety.canRecloseBreakOrder(
+                            view, simOpenOrder,
+                            sp -> {
+                                BuildPlan.Target ct = current.plan.at(FakePlayersWorker.toBlockPos(sp));
+                                return ct != null ? FakePlayersWorker.toSimBlockState(ct.state()) : null;
+                            },
+                            targetPos, desiredSim, site.area().min().getY(), site.area().max().getY())) {
+                continue;
+            }
+
+            StepContract recloseContract = new StepContract(step.stepContract().phase(), RECLOSE_CLUSTER_ID, false);
+            List<WorkStep> outwardReplacements = new ArrayList<>(openList.size());
+            for (int i = openList.size() - 1; i >= 0; i--) {
+                BuildPlan.Target cover = current.plan.at(openList.get(i));
+                outwardReplacements.add(new WorkStep(cover, air(), false, false, recloseContract));
+            }
+
+            Set<BlockPos> protectedCorridorPositions = new HashSet<>(orderedToOpen);
+            protectedCorridorPositions.add(FakePlayersWorker.toBlockPos(goalNeighbor));
+            protectedCorridorPositions.add(FakePlayersWorker.toBlockPos(goalNeighbor.above()));
+            for (SimPos cf : corridorInward) {
+                protectedCorridorPositions.add(FakePlayersWorker.toBlockPos(cf));
+                protectedCorridorPositions.add(FakePlayersWorker.toBlockPos(cf.above()));
+            }
+
+            // Batch co-located same-phase ready steps adjacent to this soffit corridor (sorted lower Y first),
+            // respecting reclose barriers and vertical column dependencies.
+            final List<SimPos> corridorForFilter = corridorInward;
+            List<WorkStep> colocated = selectColocatedReopenCandidates(
+                    current.steps,
+                    current.cursor,
+                    256,
+                    24,
+                    step.stepContract().phase(),
+                    this::isTopHungPendant,
+                    cand -> {
+                        if (cand.target().paired() || cand.target().upper()
+                                || protectedCorridorPositions.contains(cand.pos())
+                                || !level.getBlockState(cand.pos()).isAir()
+                                || (current.supply != null && !worker.hasSupply(cand))) {
+                            return false;
+                        }
+                        SimPos candSim = FakePlayersWorker.toSimPos(cand.pos());
+                        SimBlockState candState = FakePlayersWorker.toSimBlockState(cand.after());
+                        if (!VoxelReach.canSurviveAt(openedCorridorView, candSim, candState)) {
+                            return false;
+                        }
+                        for (SimPos cFeet : corridorForFilter) {
+                            if (candSim.distManhattan(cFeet) <= 2
+                                    && VoxelReach.choosePlacementAim(openedCorridorView, candSim, candState,
+                                            cand.target().replica(), cFeet) != null) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+            );
+            colocated.sort(java.util.Comparator.comparingInt(ws -> ws.pos().getY()));
+
+            Set<WorkStep> spliced = new HashSet<>();
+            spliced.add(step);
+            spliced.addAll(colocated);
+
+            List<WorkStep> queue = new ArrayList<>(current.steps.subList(0, current.cursor));
+            queue.addAll(inwardRemovals);
+            queue.add(step);
+            queue.addAll(colocated);
+            queue.addAll(outwardReplacements);
+            for (WorkStep pending : current.steps.subList(current.cursor, current.steps.size())) {
+                if (!spliced.contains(pending)) {
+                    queue.add(pending);
+                }
+            }
+            current.planning.invalidate("access_reopened");
+            current.steps = List.copyOf(queue);
+            current.deferred = 0;
+            worker.halt();
+            schedule();
+            checkpoint();
+            return true;
+        }
+        return false;
     }
 
     private void admitObstacle(WorkStep pending) {
@@ -2200,13 +3277,15 @@ final class ConstructionService {
                         && level.isUnobstructed(target.state(), pos, CollisionContext.empty())
                         && level.isUnobstructed(top.state(), above, CollisionContext.empty())) {
                     door.setOpen(null, level, actual, pos, target.state().getValue(DoorBlock.OPEN));
+                    invalidateWorkerNavigation();
                 }
                 continue;
             }
             BlockState aligned = ProjectBlocks.alignJoins(actual, target.state());
-            if (aligned != actual && level.isUnobstructed(aligned, pos, CollisionContext.empty())) {
-                level.setBlock(pos, aligned, net.minecraft.world.level.block.Block.UPDATE_CLIENTS
-                        | net.minecraft.world.level.block.Block.UPDATE_KNOWN_SHAPE);
+            if (aligned != actual && level.isUnobstructed(aligned, pos, CollisionContext.empty())
+                    && level.setBlock(pos, aligned, net.minecraft.world.level.block.Block.UPDATE_CLIENTS
+                    | net.minecraft.world.level.block.Block.UPDATE_KNOWN_SHAPE)) {
+                invalidateWorkerNavigation();
             }
         }
         return end == targets.size();
@@ -2249,7 +3328,7 @@ final class ConstructionService {
             boolean clean = true;
             for (BlockPos pos : current.clearancePositions.stream().sorted(BuildPlan.BUILD_ORDER).toList()) {
                 BlockState actual = level.getBlockState(pos);
-                BlockState expected = current.plan.at(pos) == null ? AIR : current.plan.at(pos).state();
+                BlockState expected = current.plan.at(pos) == null ? air() : current.plan.at(pos).state();
                 cuts.add(difference(pos, expected, actual));
                 clean &= matches(actual, expected);
             }
@@ -2377,7 +3456,7 @@ final class ConstructionService {
         var npc = observationTarget();
         site.requireLoaded(level);
         var built = current.plan.targets().stream()
-                .filter(target -> level.getBlockState(target.world()) == target.state()).toList();
+                .filter(target -> target.matches(level.getBlockState(target.world()))).toList();
         var windows = built.stream().filter(target -> target.state().is(Blocks.GLASS)
                 || target.state().is(Blocks.BLUE_STAINED_GLASS)
                 || target.state().is(Blocks.LIGHT_BLUE_STAINED_GLASS)).toList();
@@ -2483,7 +3562,11 @@ final class ConstructionService {
     private void stopPlanningAtCheckpoint() {
         current.planning.stop();
         if (current.state == State.RUNNING) {
-            pause(PLANNING_BLOCKED);
+            boolean missingNextMaterial = current.supply != null
+                    && current.supply.owner != null
+                    && current.cursor < current.steps.size()
+                    && nextSupplyMissing(current.supply.owner);
+            pause(missingNextMaterial ? "awaiting_materials" : PLANNING_BLOCKED);
         }
     }
 
@@ -2581,8 +3664,9 @@ final class ConstructionService {
         JsonObject npc = worker.status();
         JsonObject detail = new JsonObject();
         detail.add("present", npc.get("present"));
-        if (npc.get("present").getAsBoolean()) {
-            detail.add("local", Wire.position(current.plan.localPosition(BlockPos.containing(worker.position()))));
+        Vec3 workerPos = worker.position();
+        if (npc.get("present").getAsBoolean() && workerPos != null) {
+            detail.add("local", Wire.position(current.plan.localPosition(BlockPos.containing(workerPos))));
             detail.add("moving", npc.get("moving"));
         }
         task.add("npc", detail);
@@ -2628,16 +3712,25 @@ final class ConstructionService {
         response.add("task", taskContext());
         if (topic.equals("supply")) {
             JsonObject stock = materials(owner);
+            JsonObject reqRows = stock.get("requirements") instanceof JsonObject r ? r : new JsonObject();
+            String nextItem = current.cursor < current.steps.size()
+                    ? Warehouse.id(Warehouse.item(current.steps.get(current.cursor)))
+                    : null;
             for (String field : List.of("requirements", "recipe_inputs", "npc_items", "warehouse_items")) {
                 if (stock.get(field) instanceof JsonObject rows) {
                     JsonObject brief = new JsonObject();
-                    if (field.equals("requirements") && current.cursor < current.steps.size()) {
-                        String item = Warehouse.id(Warehouse.item(current.steps.get(current.cursor)));
-                        if (rows.has(item)) {
-                            brief.add(item, rows.get(item));
+                    if (nextItem != null && rows.has(nextItem)) {
+                        brief.add(nextItem, rows.get(nextItem));
+                    }
+                    for (String reqKey : reqRows.keySet()) {
+                        if (brief.size() < 32 && rows.has(reqKey) && !brief.has(reqKey)) {
+                            brief.add(reqKey, rows.get(reqKey));
                         }
                     }
-                    rows.entrySet().stream().limit(16).forEach(entry -> brief.add(entry.getKey(), entry.getValue()));
+                    rows.entrySet().stream()
+                            .filter(entry -> !brief.has(entry.getKey()))
+                            .limit(Math.max(0, 32 - brief.size()))
+                            .forEach(entry -> brief.add(entry.getKey(), entry.getValue()));
                     stock.add(field, brief);
                 }
             }
@@ -2744,6 +3837,20 @@ final class ConstructionService {
                     offer.addProperty("can_prepare", current.supply != null && warehouses.containsKey(owner)
                             && current.cursor < current.steps.size() && supplyNeeded());
                 }
+                if (current.supply != null && warehouses.containsKey(owner)) {
+                    JsonObject supplyBrief = new JsonObject();
+                    JsonObject stock = materials(owner);
+                    if (stock.get("warehouse_items") instanceof JsonObject whItems) {
+                        supplyBrief.add("warehouse_items", whItems);
+                    }
+                    if (stock.get("npc_items") instanceof JsonObject npcItems) {
+                        supplyBrief.add("npc_items", npcItems);
+                    }
+                    if (stock.get("requirements") instanceof JsonObject reqs) {
+                        supplyBrief.add("requirements", reqs);
+                    }
+                    offer.add("supply", supplyBrief);
+                }
                 offer.add("task", taskContext());
                 persist();
             }
@@ -2848,7 +3955,7 @@ final class ConstructionService {
             return false;
         }
         try {
-            requireSafeMutation(step, AIR, Set.of());
+            requireSafeMutation(step, air(), Set.of());
             return true;
         } catch (Wire.Problem blocked) {
             return false;
@@ -2856,9 +3963,20 @@ final class ConstructionService {
     }
 
     private boolean supplyNeeded() {
-        return current.needsScaffoldDirt
+        return hasActiveSupplySweep() || (current.needsScaffoldDirt
                 ? Warehouse.carried(worker.inventory()).getOrDefault(net.minecraft.world.item.Items.DIRT, 0) < scaffoldDirt().size()
-                : !worker.hasSupply(current.steps.get(current.cursor));
+                : !worker.hasSupply(current.steps.get(current.cursor)));
+    }
+
+    private boolean hasActiveSupplySweep() {
+        return current.supply != null && worker instanceof FakePlayersWorker fakeWorker
+                && fakeWorker.hasPendingMultiChestTransfer();
+    }
+
+    private void invalidateWorkerNavigation() {
+        if (worker instanceof FakePlayersWorker fakeWorker) {
+            fakeWorker.bumpWorldMutationEpoch();
+        }
     }
 
     private JsonObject applyStrategy(JsonObject data, UUID owner) {
@@ -3061,7 +4179,9 @@ final class ConstructionService {
         planning.running();
         if (action.kind().equals("move_to")) {
             if (worker.surveyArrived()) {
-                String code = action.stance().equals(BlockPos.containing(worker.position())) ? null : "planning_stance_changed";
+                Vec3 arrivedPos = worker.position();
+                String code = arrivedPos != null && action.stance().equals(BlockPos.containing(arrivedPos))
+                        ? null : "planning_stance_changed";
                 finishBrainAction(code, movementEvidence());
             }
             return true;
@@ -3128,7 +4248,7 @@ final class ConstructionService {
             BlockState actual = level.getBlockState(pos);
             boolean pass = step.remove() ? actual.isAir() || step.clearance() && approved != null && approved.matches(actual)
                     : approved != null && (approved.matches(actual) || installedDoorMatches(
-                            pos.equals(step.pos()) ? step : new WorkStep(approved, AIR, false), actual));
+                            pos.equals(step.pos()) ? step : new WorkStep(approved, air(), false), actual));
             if (pass) {
                 matched++;
             }

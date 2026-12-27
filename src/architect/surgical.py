@@ -210,11 +210,12 @@ def roof_cells(spec, building):
     cells = set()
     for module in modules:
         mode = module.get("mode")
-        if "from" not in module or "to" not in module:
+        if module.get("from") is None or module.get("to") is None:
             continue
         bounds = _box(module)
         if mode == "roof":
             overhang = module.get("overhang")
+            hollow = module.get("hollow")
             cells.update(
                 VoxelDesign.generate_roof(
                     module["style"],
@@ -222,10 +223,11 @@ def roof_cells(spec, building):
                     1 if overhang is None else overhang,
                     "minecraft:oak_planks",
                     module.get("ridge_axis"),
-                    hollow=bool(module.get("hollow", False)),
+                    hollow=False if hollow is None else bool(hollow),
                 )
             )
         elif mode == "roof_courses":
+            connect_steps = module.get("connect_steps")
             cells.update(
                 VoxelDesign.generate_roof_courses(
                     module.get("style"),
@@ -234,8 +236,8 @@ def roof_cells(spec, building):
                     "minecraft:oak_planks",
                     module.get("ridge_axis"),
                     pitch=module.get("pitch"),
-                    facing=module.get("facing", "north"),
-                    connect_steps=module.get("connect_steps", True),
+                    facing=module.get("facing") or "north",
+                    connect_steps=True if connect_steps is None else connect_steps,
                     height_expr=module.get("height_expr"),
                 )
             )

@@ -1,0 +1,40 @@
+﻿block_id,count,display_name,source_jar,state_count,preview
+handcrafted:spruce_bench,2,Spruce Bench,handcrafted-forge-1.20.1-3.0.6.jar,2,static_assets_verified
+handcrafted:spruce_chair,3,Spruce Chair,handcrafted-forge-1.20.1-3.0.6.jar,2,static_assets_verified
+handcrafted:spruce_table,4,Spruce Table,handcrafted-forge-1.20.1-3.0.6.jar,2,static_assets_verified
+minecraft:bamboo_trapdoor,8,Bamboo Trapdoor,BMC4.jar,4,static_assets_verified
+minecraft:chiseled_stone_bricks,7,Chiseled Stone Bricks,BMC4.jar,1,static_assets_verified
+minecraft:dark_oak_fence,59,Dark Oak Fence,BMC4.jar,8,static_assets_verified
+minecraft:dark_oak_planks,100,Dark Oak Planks,BMC4.jar,1,static_assets_verified
+minecraft:dark_oak_slab,1,Dark Oak Slab,BMC4.jar,1,static_assets_verified
+minecraft:dark_oak_stairs,38,Dark Oak Stairs,BMC4.jar,4,static_assets_verified
+minecraft:dark_oak_trapdoor,3,Dark Oak Trapdoor,BMC4.jar,1,static_assets_verified
+minecraft:lantern,17,Lantern,BMC4.jar,2,static_approximation
+minecraft:light_blue_stained_glass_pane,27,Light Blue Stained Glass Pane,BMC4.jar,2,static_assets_verified
+minecraft:polished_andesite,40,Polished Andesite,BMC4.jar,1,static_assets_verified
+minecraft:polished_andesite_slab,10,Polished Andesite Slab,BMC4.jar,2,static_assets_verified
+minecraft:polished_andesite_stairs,53,Polished Andesite Stairs,BMC4.jar,6,static_assets_verified
+minecraft:potted_bamboo,2,Potted Bamboo,BMC4.jar,1,static_assets_verified
+minecraft:shroomlight,2,Shroomlight,BMC4.jar,1,static_assets_verified
+minecraft:smooth_sandstone,29,Smooth Sandstone,BMC4.jar,1,static_assets_verified
+minecraft:spruce_door,4,Spruce Door,BMC4.jar,4,static_assets_verified
+minecraft:spruce_planks,48,Spruce Planks,BMC4.jar,1,static_assets_verified
+minecraft:spruce_stairs,10,Spruce Stairs,BMC4.jar,1,static_assets_verified
+minecraft:stone_bricks,4,Stone Bricks,BMC4.jar,1,static_assets_verified
+minecraft:stripped_dark_oak_log,213,Stripped Dark Oak Log,BMC4.jar,3,static_assets_verified
+minecraft:stripped_spruce_log,16,Stripped Spruce Log,BMC4.jar,1,static_assets_verified
+quark:black_shingles,16,Black Terracotta Shingles,Quark-4.0-462.jar,1,static_assets_verified
+quark:black_shingles_slab,116,Black Terracotta Shingle Slab,Quark-4.0-462.jar,1,static_assets_verified
+quark:black_shingles_stairs,14,Black Terracotta Shingle Stairs,Quark-4.0-462.jar,4,static_assets_verified
+quark:cyan_shingles,180,Cyan Terracotta Shingles,Quark-4.0-462.jar,1,static_assets_verified
+quark:cyan_shingles_slab,129,Cyan Terracotta Shingle Slab,Quark-4.0-462.jar,1,static_assets_verified
+quark:cyan_shingles_stairs,35,Cyan Terracotta Shingle Stairs,Quark-4.0-462.jar,4,static_assets_verified
+quark:dark_oak_bookshelf,20,Dark Oak Bookshelf,Quark-4.0-462.jar,1,static_assets_verified
+quark:limestone_bricks,26,Limestone Bricks,Quark-4.0-462.jar,1,static_assets_verified
+quark:polished_limestone,17,Polished Limestone,Quark-4.0-462.jar,1,static_assets_verified
+quark:spruce_bookshelf,14,Spruce Bookshelf,Quark-4.0-462.jar,1,static_assets_verified
+quark:vertical_spruce_planks,80,Vertical Spruce Planks,Quark-4.0-462.jar,1,static_assets_verified
+supplementaries:daub_cross_brace,10,Wattle and Daub Cross Brace,supplementaries-1.20-3.1.43-forge.jar,1,static_assets_verified
+supplementaries:daub_frame,31,Wattle and Daub Frame,supplementaries-1.20-3.1.43-forge.jar,1,static_assets_verified
+twigs:polished_tuff_bricks,104,Polished Tuff Bricks,Twigs-1.20.1-3.1.0.jar,1,static_assets_verified
+twigs:spruce_table,1,Spruce Table,Twigs-1.20.1-3.1.0.jar,1,static_assets_verified

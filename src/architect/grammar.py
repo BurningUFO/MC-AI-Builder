@@ -5,7 +5,7 @@ from itertools import product
 
 from src.architect.geometry_expression import integer_expression
 from src.circulation import AIR
-from src.construction.plan import WOOD_FAMILIES
+from src.construction.plan import VANILLA_BLOCKS, WOOD_FAMILIES
 from src.core.roof import COURSE_STYLES, roof_courses, sample_roof_heights
 
 ROOF_STYLES = ("gable", "hip", "parapet")
@@ -19,21 +19,24 @@ OPPOSITE = {"west": "east", "east": "west", "north": "south", "south": "north"}
 LIGHT_BLOCKS = {"minecraft:torch", "minecraft:wall_torch", "minecraft:lantern"}
 
 GRAMMAR_PROMPT = """For a house, prefer high-level architectural modules over hand-writing fragile block coordinates:
+- Basic volume modes: "fill" (solid cuboid), "shell" (hollow 6-face cuboid), and "erase" (cut openings with block=null).
 - A roof module has mode "roof", style "gable", "hip", or "parapet", from/to the two corners of the
-  wall footprint at the roof's eave Y, block a plank or masonry block, optional overhang (default 1),
-  and optional ridge_axis "x" or "z".
+  wall footprint at the roof's eave Y, block a plank, masonry, or shingle block, optional overhang (0-2, default 1),
+  optional hollow (bool), and optional ridge_axis "x" or "z".
 - A roof_courses module has mode "roof_courses", style "gable", "hip", "shed", "arch", or "cone" (or height_expr),
   from/to bounds, block a roof family material, optional overhang (0-2), pitch (1-4 half-blocks), ridge_axis,
-  facing (for shed), and connect_steps (default true) for smooth half-block slab/stair discretization with seam backing.
+  facing (for shed), backing_block, and connect_steps (default true) for smooth half-block slab/stair discretization with seam backing.
 - A drop_to_ground module (or drop_to_ground=true on fill/shell/framing/field) automatically extends piers or
-  retaining walls downward until resting directly on the surveyed terrain surface.
+  retaining walls downward to rest on surveyed terrain surface_y+1 when terrain heightmap data is present, or down to y=0 on flatland sites.
 - A door module has mode "door", from/to of a 1-wide single or 2-wide double doorway (bottom cell or 2-high box),
   block "*_door", facing ("north"/"east"/"south"/"west"), and optional hinge ("left"/"right"), automatically placing
   matching lower+upper halves with open=false and powered=false.
 - A window_group module has mode "window_group", from/to along a wall plane or 4-wall perimeter, block glazing,
-  optional width, height, spacing, vertical_spacing, margin, sill_block, and lintel_block.
+  optional width (1-8), height (1-8), spacing, vertical_spacing (2-16), margin (0-8), sill_block, and lintel_block.
 - A framing module has mode "framing", from/to the diagonal corners of the frame, block an overworld
-  log, optional spacing (default 4). It creates corner posts, repeated bays, and overhead beams.
+  log, optional spacing (2-8, default 4). It creates corner posts, repeated bays, and overhead beams.
+- Parametric & edit modes: "curve" (coplanar Bezier with from, control_a, control_b, to), "field" (integer coordinate predicate where),
+  and "replace_blocks" (in-place wildcard/state match with optional from/to, section, where, block, properties).
 Set changes.lighting to "torch" (default for roof modules), "lantern", or "none"."""
 
 
@@ -127,9 +130,9 @@ def generate_roof_courses(
     if prefix is None or type(connect_steps) is not bool:
         raise ValueError("渐进半格屋顶需要具备配套楼梯与半砖的木板、石材或已注册瓦材。")
     backing = backing_block or material
-    if backing not in available_mod_blocks and backing not in ROOF_MATERIALS:
-        if available_mod_blocks and backing not in set(available_mod_blocks):
-            raise ValueError(f"屋面衬底材料 {backing} 不在当前可用材料表中。")
+    allowed_backing = VANILLA_BLOCKS | set(ROOF_MATERIALS) | set(available_mod_blocks)
+    if not isinstance(backing, str) or backing not in allowed_backing:
+        raise ValueError(f"屋面衬底材料 {backing} 不在当前可用材料表中。")
     height_fn = integer_expression(height_expr) if height_expr is not None else None
     eff_style = style or ("gable" if height_fn is None else None)
     if height_fn is None and eff_style not in COURSE_STYLES:
@@ -209,6 +212,7 @@ def generate_window_group(
     margin=1,
     sill_block=None,
     lintel_block=None,
+    facing=None,
     properties=None,
     sill_properties=None,
     lintel_properties=None,
@@ -224,19 +228,23 @@ def generate_window_group(
         raise ValueError("窗组水平间距 spacing 需至少为窗宽加 1 且不超过 24 格。")
     if vertical_spacing is not None and (type(vertical_spacing) is not int or not height + 1 <= vertical_spacing <= 16):
         raise ValueError("多层窗组层高间距 vertical_spacing 需至少为窗高加 1。")
+    if facing is not None and facing not in HORIZONTAL:
+        raise ValueError("窗组朝向 facing 必须为 north、east、south 或 west。")
 
-    # Collect 1D wall runs: list of (coord_fn(u) -> (x, z), a0, a1)
+    # Collect 1D wall runs: list of (coord_fn(u) -> (x, z), a0, a1, wall_normal)
     runs = []
     if z0 == z1:
-        runs.append((lambda u, z=z0: (u, z), x0, x1))
+        wall_normal = facing if facing in ("north", "south") else "north"
+        runs.append((lambda u, z=z0: (u, z), x0, x1, wall_normal))
     elif x0 == x1:
-        runs.append((lambda u, x=x0: (x, u), z0, z1))
+        wall_normal = facing if facing in ("east", "west") else "west"
+        runs.append((lambda u, x=x0: (x, u), z0, z1, wall_normal))
     elif x1 - x0 >= 2 and z1 - z0 >= 2:
         runs.extend((
-            (lambda u, z=z0: (u, z), x0, x1),
-            (lambda u, z=z1: (u, z), x0, x1),
-            (lambda u, x=x0: (x, u), z0, z1),
-            (lambda u, x=x1: (x, u), z0, z1),
+            (lambda u, z=z0: (u, z), x0, x1, "north"),
+            (lambda u, z=z1: (u, z), x0, x1, "south"),
+            (lambda u, x=x0: (x, u), z0, z1, "west"),
+            (lambda u, x=x1: (x, u), z0, z1, "east"),
         ))
     else:
         raise ValueError("window_group 需要位于单面墙平面或至少 3×3 的围合外墙范围。")
@@ -252,15 +260,28 @@ def generate_window_group(
         y_starts = [y0]
 
     glaze_props = dict(properties or {})
-    sill_props = dict(sill_properties or {})
-    lintel_props = dict(lintel_properties or {})
+    base_sill_props = dict(sill_properties or {})
+    base_lintel_props = dict(lintel_properties or {})
     placements = {}
     erased = set()
 
-    for coord_fn, a0, a1 in runs:
+    def _trim_props(trim_block: str, base_props: dict, wall_normal: str, *, is_sill: bool) -> dict:
+        props = dict(base_props)
+        if trim_block.endswith("_slab"):
+            props.setdefault("type", "top" if is_sill else "bottom")
+        elif trim_block.endswith("_stairs"):
+            props.setdefault("facing", OPPOSITE[wall_normal])
+            props.setdefault("half", "top" if is_sill else "bottom")
+        elif trim_block.endswith(("_log", "_wood", "_beam", "_stem", "_hyphae")):
+            props.setdefault("axis", "x" if wall_normal in ("north", "south") else "z")
+        return props
+
+    for coord_fn, a0, a1, wall_normal in runs:
         usable = (a1 - margin) - (a0 + margin) + 1
         if usable < width:
             continue
+        run_sill_props = _trim_props(sill_block, base_sill_props, wall_normal, is_sill=True) if sill_block is not None else None
+        run_lintel_props = _trim_props(lintel_block, base_lintel_props, wall_normal, is_sill=False) if lintel_block is not None else None
         count = 1 + (usable - width) // step
         used = (count - 1) * step + width
         offset = a0 + margin + (usable - used) // 2
@@ -270,10 +291,10 @@ def generate_window_group(
             for wy0 in y_starts:
                 if sill_block is not None:
                     for wx, wz in cols:
-                        placements[(wx, wy0 - 1, wz)] = (sill_block, sill_props)
+                        placements[(wx, wy0 - 1, wz)] = (sill_block, dict(run_sill_props))
                 if lintel_block is not None:
                     for wx, wz in cols:
-                        placements[(wx, wy0 + win_h, wz)] = (lintel_block, lintel_props)
+                        placements[(wx, wy0 + win_h, wz)] = (lintel_block, dict(run_lintel_props))
                 for wy in range(wy0, wy0 + win_h):
                     for wx, wz in cols:
                         pos = (wx, wy, wz)
@@ -281,7 +302,7 @@ def generate_window_group(
                             erased.add(pos)
                             placements.pop(pos, None)
                         else:
-                            placements[pos] = (block_id, glaze_props)
+                            placements[pos] = (block_id, dict(glaze_props))
                             erased.discard(pos)
 
     if not placements and not erased:

@@ -1,5 +1,6 @@
 """Versioned plan envelope for the existing sparse Minecraft building model."""
 
+from collections import deque
 from collections.abc import Sequence
 from hashlib import sha256
 import json
@@ -72,6 +73,27 @@ def _is_non_roof_bottom_stair(state: BlockState) -> bool:
     return dict(state.properties).get("half") != "top"
 
 
+def _is_solid_floor_support(state: BlockState) -> bool:
+    path = _block_path(state.block_id).lower()
+    if path in ("air", "cave_air", "void_air", "water", "flowing_water", "lava", "flowing_lava"):
+        return False
+    if path in _LIGHT_PATHS or path.endswith(("_lantern", "_torch")):
+        return False
+    if path in ("door", "trapdoor", "lever", "sign", "banner", "carpet", "ladder", "flower_pot", "iron_bars"):
+        return False
+    if path.startswith("potted_") or path.endswith((
+        "_door", "_trapdoor", "_fence_gate", "_button", "_pressure_plate",
+        "_sign", "_hanging_sign", "_banner", "_carpet", "_ladder",
+    )):
+        return False
+    return True
+
+
+def _is_full_glass(state: BlockState) -> bool:
+    path = _block_path(state.block_id).lower()
+    return path == "glass" or path.endswith("_stained_glass")
+
+
 def _is_deferrable_furnishing_state(state: BlockState, *, allow_decor_stair: bool = False) -> bool:
     path = _block_path(state.block_id)
     if path in _NON_DEFERRABLE_EXACT or path.endswith(_NON_DEFERRABLE_SUFFIXES):
@@ -81,21 +103,196 @@ def _is_deferrable_furnishing_state(state: BlockState, *, allow_decor_stair: boo
     return any(keyword in path for keyword in _DEFERRABLE_KEYWORDS)
 
 
+def _roof_family_members(block_id: str) -> set[str]:
+    if not isinstance(block_id, str) or ":" not in block_id:
+        return set()
+    ns, path = block_id.split(":", 1)
+    members = {block_id}
+    for base in dict.fromkeys((
+        path.removesuffix("_planks"),
+        path.removesuffix("_stairs"),
+        path.removesuffix("_slab"),
+        path,
+        path.removesuffix("s"),
+    )):
+        if base:
+            members.update((
+                f"{ns}:{base}",
+                f"{ns}:{base}_planks",
+                f"{ns}:{base}_stairs",
+                f"{ns}:{base}_slab",
+                f"{ns}:{base}s",
+            ))
+    if path in ("stone_bricks", "stone_brick_stairs", "stone_brick_slab"):
+        members.update({"minecraft:stone_bricks", "minecraft:stone_brick_stairs", "minecraft:stone_brick_slab"})
+    elif path in ("bricks", "brick_stairs", "brick_slab"):
+        members.update({"minecraft:bricks", "minecraft:brick_stairs", "minecraft:brick_slab"})
+    return members
+
+
+def _detect_roof_cells(
+    by_local: Mapping[Position, BlockState],
+    *,
+    min_local_y: int,
+    modules: Sequence[Mapping[str, Any]] | None = None,
+    sections: Sequence[Mapping[str, Any]] | None = None,
+    kind: str | None = None,
+) -> set[Position]:
+    roof_cells: set[Position] = set()
+    col_max_y: dict[tuple[int, int], int] = {}
+    for (x, y, z), state in by_local.items():
+        path = _block_path(state.block_id)
+        if path not in _LIGHT_PATHS:
+            prev = col_max_y.get((x, z))
+            if prev is None or y > prev:
+                col_max_y[(x, z)] = y
+        if (
+            "shingles" in path
+            or path.endswith(("_tile", "_tile_stairs", "_tile_slab"))
+            or (path in ("bricks", "brick_slab", "brick_stairs") and y >= min_local_y + 8)
+        ):
+            roof_cells.add((x, y, z))
+
+    if kind == "cottage":
+        roof_cells.update(pos for pos, st in by_local.items() if pos[1] == 3 and _block_path(st.block_id) not in _LIGHT_PATHS)
+    elif kind == "window_wall" and col_max_y:
+        top_y = max(col_max_y.values())
+        if top_y >= 2:
+            roof_cells.update(
+                pos for pos, st in by_local.items()
+                if pos[2] == 0 and pos[1] == top_y and _block_path(st.block_id) not in _LIGHT_PATHS
+            )
+
+    raw_modules: list[Mapping[str, Any]] = []
+    if sections:
+        for sec in sections:
+            if isinstance(sec, Mapping):
+                raw_modules.extend(m for m in sec.get("modules", ()) if isinstance(m, Mapping))
+    if modules:
+        raw_modules.extend(m for m in modules if isinstance(m, Mapping))
+
+    for mod in raw_modules:
+        mode = mod.get("mode")
+        if mode in ("roof", "roof_courses") and "from" in mod and "to" in mod:
+            a, b = mod["from"], mod["to"]
+            if not (isinstance(a, Sequence) and isinstance(b, Sequence) and len(a) >= 3 and len(b) >= 3):
+                continue
+            default_ov = 1 if mode == "roof" else 0
+            ov = default_ov if mod.get("overhang") is None else int(mod["overhang"])
+            rx0, rx1 = min(a[0], b[0]) - ov, max(a[0], b[0]) + ov
+            rz0, rz1 = min(a[2], b[2]) - ov, max(a[2], b[2]) + ov
+            ry0 = min(a[1], b[1]) - (1 if mode == "roof" else 0)
+            if mode == "roof_courses":
+                ry0 -= 1
+            allowed_ids = _roof_family_members(mod.get("block") or "") | _roof_family_members(mod.get("backing_block") or "")
+            for pos, st in by_local.items():
+                x, y, z = pos
+                if rx0 <= x <= rx1 and rz0 <= z <= rz1 and y >= ry0 and _block_path(st.block_id) not in _LIGHT_PATHS:
+                    if not allowed_ids or st.block_id in allowed_ids:
+                        roof_cells.add(pos)
+
+    # Pure-geometric detection for non-shingle pitched roofs when module provenance is absent
+    base_floor_y = 0 if any(p[1] >= 0 for p in by_local) else min_local_y
+    eave_min_y = base_floor_y + 2
+    geom_roof_seeds: set[Position] = set()
+    for (x, y, z), state in by_local.items():
+        if (x, y, z) in roof_cells or y < eave_min_y or col_max_y.get((x, z)) != y:
+            continue
+        if not _is_non_roof_bottom_stair(state):
+            continue
+        facing = dict(state.properties).get("facing", "")
+        step_xz = _CARDINAL_STEPS.get(facing)
+        if step_xz is None:
+            continue
+        dx, dz = step_xz
+        # Must form part of a lateral course or canopy (at least one lateral neighbor at y or y±1)
+        has_lateral = any(
+            col_max_y.get((x + ldx, z + ldz)) in (y - 1, y, y + 1)
+            for ldx, ldz in ((-dz, dx), (dz, -dx))
+        )
+        if not has_lateral:
+            continue
+        # Trace outward (-dx, -dz) down the sky-exposed slope to the eave edge
+        ex, ey, ez = x, y, z
+        for _ in range(24):
+            nx, nz = ex - dx, ez - dz
+            ntop = col_max_y.get((nx, nz))
+            if ntop is None or ntop < eave_min_y or not (ey - 1 <= ntop <= ey):
+                break
+            nst = by_local.get((nx, ntop, nz))
+            if nst is None or not (_block_path(nst.block_id).endswith(("_stairs", "_slab"))):
+                break
+            ex, ey, ez = nx, ntop, nz
+        outside_top = col_max_y.get((ex - dx, ez - dz))
+        if outside_top is None or outside_top <= ey - 2:
+            geom_roof_seeds.add((x, y, z))
+
+    if geom_roof_seeds:
+        roof_cells.update(geom_roof_seeds)
+        roof_families: set[str] = set()
+        for pos in geom_roof_seeds:
+            roof_families.update(_roof_family_members(by_local[pos].block_id))
+        min_seed_y = min(p[1] for p in geom_roof_seeds)
+        queue: deque[Position] = deque(geom_roof_seeds)
+        while queue:
+            cx, cy, cz = queue.popleft()
+            # Include direct seam-backing block immediately beneath a roof slope cell
+            below = (cx, cy - 1, cz)
+            below_st = by_local.get(below)
+            if (
+                below_st is not None
+                and below not in roof_cells
+                and cy - 1 >= max(eave_min_y, min_seed_y - 1)
+                and below_st.block_id in roof_families
+            ):
+                roof_cells.add(below)
+            for ndx, ndz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, nz = cx + ndx, cz + ndz
+                ntop = col_max_y.get((nx, nz))
+                if ntop is None or ntop < min_seed_y or abs(ntop - cy) > 1:
+                    continue
+                npos = (nx, ntop, nz)
+                if npos in roof_cells:
+                    continue
+                nst = by_local.get(npos)
+                if nst is not None and nst.block_id in roof_families and _block_path(nst.block_id) not in _LIGHT_PATHS:
+                    roof_cells.add(npos)
+                    queue.append(npos)
+
+    return roof_cells
+
+
 def infer_step_contracts(
     building: Building,
     *,
-    foundation: Sequence[Position] = (),
+    foundation: Sequence[Sequence[int]] = (),
+    modules: Sequence[Mapping[str, Any]] | None = None,
+    sections: Sequence[Mapping[str, Any]] | None = None,
+    kind: str | None = None,
 ) -> dict[Position, StepContract]:
     """Infer Plan Contract v2 phase and defer_on_shortage annotations aligned with Java PhaseClusterScheduler."""
     if not building.blocks:
         return {}
-    foundation_set = {(p[0], p[1], p[2]) for p in foundation}
+    foundation_set: set[Position] = set()
+    for p in foundation or ():
+        if isinstance(p, Sequence) and not isinstance(p, (str, bytes)):
+            if len(p) == 2:
+                foundation_set.add((int(p[0]), -1, int(p[1])))
+            elif len(p) >= 3:
+                foundation_set.add((int(p[0]), int(p[1]), int(p[2])))
     by_local = {pos: blk.state for pos, blk in building.blocks.items()}
     min_local_y = min(pos[1] for pos in by_local)
+    roof_cells = _detect_roof_cells(
+        by_local,
+        min_local_y=min_local_y,
+        modules=modules,
+        sections=sections,
+        kind=kind,
+    )
 
     circulation_stairs: set[Position] = set()
     for (x, y, z), state in by_local.items():
-        if not _is_non_roof_bottom_stair(state):
+        if (x, y, z) in roof_cells or not _is_non_roof_bottom_stair(state):
             continue
         if y <= 1:
             circulation_stairs.add((x, y, z))
@@ -104,14 +301,18 @@ def infer_step_contracts(
         step_xz = _CARDINAL_STEPS.get(facing)
         if step_xz is not None:
             dx, dz = step_xz
-            up_state = by_local.get((x + dx, y + 1, z + dz))
-            down_state = by_local.get((x - dx, y - 1, z - dz))
+            up_pos = (x + dx, y + 1, z + dz)
+            down_pos = (x - dx, y - 1, z - dz)
+            up_state = by_local.get(up_pos) if up_pos not in roof_cells else None
+            down_state = by_local.get(down_pos) if down_pos not in roof_cells else None
             if (up_state is not None and _is_non_roof_bottom_stair(up_state)) or (
                 down_state is not None and _is_non_roof_bottom_stair(down_state)
             ):
                 circulation_stairs.add((x, y, z))
 
     def is_furnishing(pos: Position, state: BlockState) -> bool:
+        if pos in roof_cells:
+            return False
         path = _block_path(state.block_id)
         if path in _LIGHT_PATHS or path.endswith(("_door", "_trapdoor", "_fence_gate")):
             return True
@@ -125,13 +326,18 @@ def infer_step_contracts(
         ):
             return True
         if _is_non_roof_bottom_stair(state) and pos not in circulation_stairs and pos[1] > 1:
-            if (pos[0], pos[1] + 1, pos[2]) not in by_local:
+            below_state = by_local.get((pos[0], pos[1] - 1, pos[2]))
+            if (
+                (pos[0], pos[1] + 1, pos[2]) not in by_local
+                and below_state is not None
+                and _is_solid_floor_support(below_state)
+            ):
                 return True
         return False
 
     max_wall_top_y = -(10**9)
     for pos, state in by_local.items():
-        if "shingles" not in _block_path(state.block_id) and not is_furnishing(pos, state):
+        if pos not in roof_cells and not is_furnishing(pos, state):
             if pos[1] > max_wall_top_y:
                 max_wall_top_y = pos[1]
 
@@ -139,7 +345,9 @@ def infer_step_contracts(
     for pos, state in by_local.items():
         path = _block_path(state.block_id)
         y = pos[1]
-        if is_furnishing(pos, state) and pos not in circulation_stairs:
+        if pos in roof_cells and path not in _LIGHT_PATHS:
+            contracts[pos] = StepContract(BuildPhase.ROOF, None, False)
+        elif is_furnishing(pos, state) and pos not in circulation_stairs:
             contracts[pos] = StepContract(
                 BuildPhase.FURNISHING,
                 None,
@@ -153,6 +361,97 @@ def infer_step_contracts(
             contracts[pos] = StepContract(BuildPhase.ROOF, None, False)
         elif pos in foundation_set or y <= 0 or (pos in circulation_stairs and y <= 5):
             contracts[pos] = StepContract(BuildPhase.FOUNDATION_STAIRS, None, False)
+
+    # Multi-tier / double-eave dependency promotion: any default STRUCTURE cell sitting directly above
+    # a lower ROOF cell in the same (x, z) column (plus unassigned STRUCTURE cells supported solely by ROOF)
+    # must build in ROOF (bottom-up by Y) after the lower roof skirt is in place.
+    roof_min_y_by_col: dict[tuple[int, int], int] = {}
+    for (rx, ry, rz), contract in contracts.items():
+        if contract.phase == BuildPhase.ROOF:
+            prev_min = roof_min_y_by_col.get((rx, rz))
+            if prev_min is None or ry < prev_min:
+                roof_min_y_by_col[(rx, rz)] = ry
+    if roof_min_y_by_col:
+        promoted = True
+        for (px, py, pz), state in by_local.items():
+            if (px, py, pz) in contracts or _block_path(state.block_id) in _LIGHT_PATHS:
+                continue
+            col_roof_y = roof_min_y_by_col.get((px, pz))
+            if col_roof_y is not None and py > col_roof_y:
+                contracts[(px, py, pz)] = StepContract(BuildPhase.ROOF, None, False)
+        while promoted:
+            promoted = False
+            for (px, py, pz), state in by_local.items():
+                if (px, py, pz) in contracts or _block_path(state.block_id) in _LIGHT_PATHS:
+                    continue
+                has_roof_support = False
+                has_non_roof_support = False
+                for dx, dy, dz in ((0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)):
+                    npos = (px + dx, py + dy, pz + dz)
+                    if npos not in by_local:
+                        continue
+                    nc = contracts.get(npos)
+                    nphase = nc.phase if nc is not None else BuildPhase.STRUCTURE
+                    if nphase == BuildPhase.FURNISHING:
+                        continue
+                    if nphase == BuildPhase.ROOF:
+                        has_roof_support = True
+                    else:
+                        has_non_roof_support = True
+                if has_roof_support and not has_non_roof_support:
+                    contracts[(px, py, pz)] = StepContract(BuildPhase.ROOF, None, False)
+                    promoted = True
+
+    # Invariant I-7b: Structural load-bearing glazing closure.
+    # Promote glass / stained_glass blocks that support disconnected STRUCTURE/ROOF blocks directly above them
+    # (propagating downward through contiguous vertical glass columns) so dome/greenhouse ribs are never stranded.
+    def _phase_of(p: Position) -> BuildPhase:
+        c = contracts.get(p)
+        return c.phase if c is not None else BuildPhase.STRUCTURE
+
+    ground_roots: list[Position] = []
+    for p in by_local:
+        if _phase_of(p) == BuildPhase.FURNISHING:
+            continue
+        if p in foundation_set or p[1] <= 0 or (min_local_y > 0 and p[1] == min_local_y):
+            ground_roots.append(p)
+    if not ground_roots:
+        ground_roots = [p for p in by_local if p[1] == min_local_y and _phase_of(p) != BuildPhase.FURNISHING]
+
+    grounded_non_furn: set[Position] = set(ground_roots)
+    gqueue: deque[Position] = deque(ground_roots)
+    while gqueue:
+        gx, gy, gz = gqueue.popleft()
+        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            nb = (gx + dx, gy + dy, gz + dz)
+            if nb in by_local and nb not in grounded_non_furn and _phase_of(nb) != BuildPhase.FURNISHING:
+                grounded_non_furn.add(nb)
+                gqueue.append(nb)
+
+    disconnected_load: set[Position] = {
+        p for p in by_local
+        if _phase_of(p) in (BuildPhase.STRUCTURE, BuildPhase.ROOF) and p not in grounded_non_furn
+    }
+    if disconnected_load:
+        glass_promoted = True
+        while glass_promoted:
+            glass_promoted = False
+            for ux, uy, uz in list(disconnected_load):
+                u_phase = _phase_of((ux, uy, uz))
+                if u_phase not in (BuildPhase.STRUCTURE, BuildPhase.ROOF):
+                    continue
+                below_pos = (ux, uy - 1, uz)
+                below_st = by_local.get(below_pos)
+                if below_st is None or _phase_of(below_pos) != BuildPhase.FURNISHING:
+                    continue
+                if not _is_full_glass(below_st):
+                    continue
+                if u_phase == BuildPhase.ROOF:
+                    contracts[below_pos] = StepContract(BuildPhase.ROOF, None, False)
+                else:
+                    contracts.pop(below_pos, None)  # Default STRUCTURE, defer_on_shortage=False
+                disconnected_load.add(below_pos)
+                glass_promoted = True
     return contracts
 
 

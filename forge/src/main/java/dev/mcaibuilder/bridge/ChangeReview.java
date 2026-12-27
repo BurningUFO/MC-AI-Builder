@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -21,11 +22,19 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
 
     static ChangeReview inspect(ServerLevel level, BuildSite site, BuildPlan old, BuildPlan next,
                                 SiteSnapshot snapshot, Consumer<WorkStep> checkSafety) {
-        return inspect(level, site, old, next, snapshot, Set.of(), checkSafety);
+        return inspect(level, site, old, next, snapshot, null, true, Set.of(), Map.of(), checkSafety);
     }
 
     static ChangeReview inspect(ServerLevel level, BuildSite site, BuildPlan old, BuildPlan next,
                                 SiteSnapshot snapshot, Set<BlockPos> temporaryScaffolds,
+                                Consumer<WorkStep> checkSafety) {
+        return inspect(level, site, old, next, snapshot, null, true, temporaryScaffolds, Map.of(), checkSafety);
+    }
+
+    static ChangeReview inspect(ServerLevel level, BuildSite site, BuildPlan old, BuildPlan next,
+                                SiteSnapshot snapshot, Set<Block> palette, boolean baseCompleted,
+                                Set<BlockPos> temporaryScaffolds,
+                                Map<BlockPos, String> structuralViolations,
                                 Consumer<WorkStep> checkSafety) {
         Set<BlockPos> positions = new TreeSet<>(BuildPlan.BUILD_ORDER);
         positions.addAll(old.byPosition().keySet());
@@ -37,23 +46,25 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
         JsonArray changes = new JsonArray();
         List<WorkStep> removals = new ArrayList<>();
         List<WorkStep> placements = new ArrayList<>();
+        boolean allowProjectBlocks = old.sourceProject() != null || next.sourceProject() != null;
         for (BlockPos pos : positions) {
             BuildPlan.Target wanted = next.at(pos);
             BlockState actual = temporaryScaffolds.contains(pos) ? AIR : level.getBlockState(pos);
             BlockState desired = goal(wanted);
-            boolean unchanged = cellUnchanged(level, snapshot, temporaryScaffolds, old, next, pos, wanted, actual, desired);
-            if (wanted == null && !snapshot.owns(pos)) {
+            boolean owned = ownsCell(level, snapshot, old, palette, allowProjectBlocks, pos, actual);
+            boolean unchanged = cellUnchanged(level, snapshot, old, next, palette, allowProjectBlocks, baseCompleted,
+                    temporaryScaffolds, pos, wanted, actual, desired);
+            if (wanted == null && !owned) {
                 continue;
             }
-            String reason = null;
+            String reason = wanted != null ? structuralViolations.get(pos) : null;
             String category;
             WorkStep removal = null;
             WorkStep placement = null;
             if (!unchanged) {
                 if (!actual.isAir()) {
                     var previous = new BuildPlan.Target(next.localPosition(pos), pos, actual, actual.getBlock().asItem());
-                    removal = snapshot.owns(pos) && actual.getBlock() == goal(old.at(pos)).getBlock()
-                            ? new WorkStep(previous, actual, true) : WorkStep.clear(next, pos, actual);
+                    removal = owned ? new WorkStep(previous, actual, true) : WorkStep.clear(next, pos, actual);
                 }
                 if (wanted != null) {
                     placement = new WorkStep(wanted, AIR, false);
@@ -66,7 +77,9 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
                         checkSafety.accept(placement);
                     }
                 } catch (Wire.Problem problem) {
-                    reason = problem.code;
+                    if (reason == null) {
+                        reason = problem.code;
+                    }
                 }
             }
             if (reason != null) {
@@ -95,7 +108,7 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
                 row.add("local_actual", Wire.state(actual.rotate(next.inverseRotation())));
                 row.add("local_desired", Wire.state(desired.rotate(next.inverseRotation())));
             }
-            row.addProperty("npc_owned", snapshot.owns(pos));
+            row.addProperty("npc_owned", owned);
             if (reason != null) {
                 row.addProperty("reason", reason);
             }
@@ -131,10 +144,12 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
         return new ChangeReview(report, List.copyOf(removals), counts.get("conflict"));
     }
 
-    private static boolean cellUnchanged(ServerLevel level, SiteSnapshot snapshot, Set<BlockPos> temporaryScaffolds,
-                                         BuildPlan old, BuildPlan next, BlockPos pos,
+    private static boolean cellUnchanged(ServerLevel level, SiteSnapshot snapshot,
+                                         BuildPlan old, BuildPlan next, Set<Block> palette,
+                                         boolean allowProjectBlocks, boolean baseCompleted,
+                                         Set<BlockPos> temporaryScaffolds, BlockPos pos,
                                          BuildPlan.Target wanted, BlockState actual, BlockState desired) {
-        if (!singleCellMatches(snapshot, old, next, pos, wanted, actual, desired)) {
+        if (!singleCellMatches(snapshot, old, next, baseCompleted, pos, wanted, actual, desired)) {
             return false;
         }
         if (wanted != null && (wanted.paired() || wanted.upper())) {
@@ -142,7 +157,8 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
             BuildPlan.Target partnerWanted = next.at(partnerPos);
             if (partnerWanted != null) {
                 BlockState partnerActual = temporaryScaffolds.contains(partnerPos) ? AIR : level.getBlockState(partnerPos);
-                if (!singleCellMatches(snapshot, old, next, partnerPos, partnerWanted, partnerActual, goal(partnerWanted))) {
+                if (!singleCellMatches(snapshot, old, next, baseCompleted, partnerPos,
+                        partnerWanted, partnerActual, goal(partnerWanted))) {
                     return false;
                 }
             }
@@ -150,19 +166,41 @@ record ChangeReview(JsonObject report, List<WorkStep> steps, int conflicts) {
         return true;
     }
 
-    private static boolean singleCellMatches(SiteSnapshot snapshot, BuildPlan old, BuildPlan next, BlockPos pos,
+    private static boolean singleCellMatches(SiteSnapshot snapshot, BuildPlan old, BuildPlan next,
+                                             boolean baseCompleted, BlockPos pos,
                                              BuildPlan.Target wanted, BlockState actual, BlockState desired) {
         if (wanted != null ? wanted.matches(actual) : ConstructionService.matches(actual, desired)) {
             return true;
         }
         if (wanted != null && wanted.replica()
                 && actual.getBlock() instanceof net.minecraft.world.level.block.DoorBlock
-                && snapshot.owns(wanted.upper() ? pos.below() : pos)
+                && (snapshot.ownsBlockState(pos, actual, old)
+                    || (wanted.upper() && snapshot.ownsBlock(pos.below(), actual.getBlock(), old)))
                 && ProjectBlocks.alignDoorOpen(actual, desired) == desired) {
             return true;
         }
-        return next.terrain() == null && next.localized()
+        return baseCompleted && next.terrain() == null && next.localized()
                 && ConstructionService.matches(goal(old.at(pos)), desired);
+    }
+
+    static boolean ownsCell(ServerLevel level, SiteSnapshot snapshot, BuildPlan old, Set<Block> palette,
+                            boolean allowProjectBlocks, BlockPos pos, BlockState actual) {
+        if (actual == null || actual.isAir() || Clearance.managed(actual) || !actual.getFluidState().isEmpty()) {
+            return false;
+        }
+        boolean allowedRemoval = palette == null || palette.contains(actual.getBlock())
+                || (allowProjectBlocks && ProjectBlocks.allowed(actual));
+        if (!allowedRemoval) {
+            return false;
+        }
+        if (snapshot.ownsBlockState(pos, actual, old)) {
+            return true;
+        }
+        if (ProjectBlocks.upper(actual)) {
+            BlockState lower = level.getBlockState(pos.below());
+            return lower.is(actual.getBlock()) && snapshot.ownsBlockState(pos.below(), lower, old);
+        }
+        return false;
     }
 
     private static BlockState goal(BuildPlan.Target target) {

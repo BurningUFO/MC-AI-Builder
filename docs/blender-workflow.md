@@ -117,3 +117,48 @@ Cycles 优先探测 OptiX，再探测 CUDA，必要时使用 CPU。`render.json`
 同一份中世纪住宅的八格窗户改色蓝图，在本机 Blender 5.2.4 中也测了两次命令。旧 draft 输出四张 720×600 图、保存并重开工程，用时 **9.54 秒**。新版 quick 输出一张同分辨率的正面图，用时 **3.52 秒**，包括这次修改的索引刷新。另用原有命令重新生成经典住宅并重开验证，四张图均可解码。此次会话的 GPU 探测未返回可用设备，测量使用 Cycles CPU。
 
 标本馆门廊改前的工程覆盖 3546 格、32 个合并部件、5 个场景、13 个机位和 35 张嵌入贴图。实际切换了相机标记和屋顶部件可见性，当时的 7 张 1440×1200 成图用时约 4 分 46 秒。门廊改后复验覆盖 3568 格，沿用 `previews/oxbow_herbarium/final/`。 [前后效果与重开记录](previews/fine-detail/README.md)
+
+## 蓝图导出、离线可建造性审计与双脑 Architect CLI
+
+除独立 Blender 建模与渲染外，`python -m src` 现提供面向跨工具互操作、纯 CPU 生存仿真验收与工作区健康巡检的四组子命令，均可在不启动 Minecraft 与无 GPU 环境（`$env:MC_AI_BUILDER_RENDER_MODE = 'skip'`）下直接运行：
+
+~~~powershell
+# 1. 导出为 Sponge .schem（v2/v3）或原版 Structure .nbt，并可选做无损往返校验
+& $py -B -m src export projects/cliffside_lantern_archive --format schem --schem-version 2 --verify-roundtrip --out out/cliffside.schem
+& $py -B -m src export projects/cliffside_lantern_archive --format nbt --include-air --verify-roundtrip --out out/cliffside.nbt
+
+# 2. 静态 SpatialLinter + 动线与后勤审计；加 --simulate 同时运行纯 Java CpuConstructionSimulator 生存仿真，加 --strict 在失败时返回非零退出码
+& $py -B -m src audit projects/cliffside_lantern_archive --ground-y 0 --simulate --strict --out out/audit.json --markdown out/audit.md
+
+# 3. 将外部 .json / .nbt / .schem 蓝图编译为 Plan Contract v2 生存施工包（building.json + construction-plan.json）
+& $py -B -m src import-plan out/cliffside.schem --building-id cliffside_imported --origin 0 0 0 --rotation 0 --out-dir out/imported-bundle
+
+# 4. 扫描工作区全部正式工程的 SpatialLinter、可达性与定点修复建议（--include-custom 可纳入临时 custom_* 工程；加 --simulate 联动无头 Java CpuConstructionSimulator 对比修复前后生存建造完成度）
+& $py -B -m src health --workspace . --out out/workspace-health.json
+& $py -B -m src health --workspace . --simulate --out out/workspace-health-sim.json
+~~~
+
+| 子命令 | 关键参数与默认行为 | 用途说明 |
+| --- | --- | --- |
+| `export <project>` | `--format {nbt,schem}`（默认 `schem`）、`--schem-version {2,3}`（默认 `2`）、`--include-air`、`--verify-roundtrip`、`--out <path>` | 无损导出方块与属性至主流蓝图格式 |
+| `audit <project>` | `--ground-y <int>`、`--out <json>`、`--markdown <md>`、`--simulate`、`--strict` | 静态空间/门洞/后勤检查，可选联动无头 Java 生存仿真器验收 |
+| `import-plan <source>` | `--building-id <id>`、`--origin X Y Z`、`--rotation {0,90,180,270}`、`--out-dir <dir>` | 外部蓝图规范化导入与 Plan Contract v2 分阶段打包 |
+| `health` | `--workspace <root>`、`--include-custom`、`--simulate`、`--out <json>` | 批量巡检 `projects/` 工程健康度与定向修复建议，加 `--simulate` 可对比修复前后的纯 Java 生存建造完成度 |
+
+### Dual-Brain Architect 服务启动参数（`python -m src.architect`）
+
+独立 Architect 编排服务支持 `http`、`fixture`、`codex`、`gemini` 与双脑自动热切换 `auto`（默认主脑由 `--primary-brain` 或环境变量 `MC_AI_BUILDER_PRIMARY_BRAIN` 指定，缺省为 `gemini`，遇 `429`/配额/连接错误自动粘性切换至备脑）：
+
+~~~powershell
+# 自动双脑模式（Gemini 主脑 + Codex 备脑热切换，带现场视觉观察与后台规划）
+& $py -B -m src.architect --config <mcaibuilder-architect.json> --instance <BMC4 目录> `
+  --provider auto --primary-brain gemini `
+  --gemini-fast-model gemini-helium-low --gemini-deep-model gemini-4-neon-low --gemini-effort high `
+  --share-observations --planning
+
+# 仅使用 Gemini 或仅使用 Codex 单脑模式
+& $py -B -m src.architect --config <mcaibuilder-architect.json> --instance <BMC4 目录> --provider gemini
+& $py -B -m src.architect --config <mcaibuilder-architect.json> --instance <BMC4 目录> --provider codex --codex-model <model> --codex-effort <effort>
+~~~
+
+核心标志速查：`--provider {http,fixture,codex,gemini,auto}`、`--primary-brain {gemini,codex}`、`--gemini-fast-model`（默认 `gemini-helium-low`）、`--gemini-deep-model`（默认 `gemini-4-neon-low`）、`--gemini-effort {low,medium,high,xhigh,max}`（默认 `high`）、`--codex-model`、`--codex-effort`、`--codex-budget-log`、`--codex-max-tokens`、`--codex-max-turns`、`--share-observations`、`--planning / --no-planning`。详细性能机理与多层实机基准见 [V1.2–V1.3 极限压榨工程白皮书](v1-2-extreme-squeeze-benchmark-report.md)。

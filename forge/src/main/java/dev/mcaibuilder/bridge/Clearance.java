@@ -307,7 +307,10 @@ final class Clearance {
             if (!adjacent.getFluidState().isEmpty() || WorldObservation.hazard(adjacent)) {
                 return new BlockedMutation("hazardous_terrain", neighbor);
             }
-            boolean attached = !Block.isShapeFullBlock(adjacent.getCollisionShape(level, neighbor));
+            boolean groundedPlant = direction.getAxis().isHorizontal()
+                    && (adjacent.getBlock() instanceof BushBlock || adjacent.getBlock() instanceof IPlantable)
+                    && adjacent.canSurvive(level, neighbor);
+            boolean attached = !groundedPlant && !Block.isShapeFullBlock(adjacent.getCollisionShape(level, neighbor));
             boolean supported = direction == Direction.UP || attached && direction.getAxis().isHorizontal();
             if (adjacent.is(Blocks.NETHER_PORTAL) || adjacent.is(Blocks.END_PORTAL)
                     || supported && site.worksite().protectedAt(neighbor)) {

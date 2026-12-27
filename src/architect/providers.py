@@ -50,6 +50,58 @@ class InvalidOutput(ModelError):
     pass
 
 
+def _valid_str_or_list(value) -> bool:
+    if type(value) is str:
+        return bool(value.strip())
+    if type(value) is list and 1 <= len(value) <= 32:
+        return all(type(item) is str and bool(item.strip()) for item in value)
+    return False
+
+
+def _valid_props_dict(value) -> bool:
+    return (
+        isinstance(value, dict)
+        and len(value) <= 16
+        and all(type(k) is str and bool(k) and type(v) is str for k, v in value.items())
+    )
+
+
+def _valid_edit_box(value) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == {"from", "to"}
+        and all(
+            type(value[k]) is list
+            and len(value[k]) == 3
+            and all(type(axis) is int and abs(axis) <= 128 for axis in value[k])
+            for k in ("from", "to")
+        )
+    )
+
+
+def _validate_replace_rule(rule: dict) -> bool:
+    allowed = {"surface", "material", "to_block", "block", "match", "from_block", "where", "box", "section", "properties"}
+    if not isinstance(rule, dict) or set(rule) - allowed:
+        return False
+    target = rule.get("to_block") or rule.get("material") or rule.get("block")
+    if type(target) is not str or not target.strip():
+        return False
+    for key in ("material", "to_block", "block", "from_block"):
+        if key in rule and (type(rule[key]) is not str or not rule[key].strip()):
+            return False
+    if "match" in rule and not _valid_str_or_list(rule["match"]):
+        return False
+    if "section" in rule and not _valid_str_or_list(rule["section"]):
+        return False
+    if "where" in rule and (type(rule["where"]) is not str or not 0 < len(rule["where"].strip()) <= 240):
+        return False
+    if "box" in rule and not _valid_edit_box(rule["box"]):
+        return False
+    if "properties" in rule and not _valid_props_dict(rule["properties"]):
+        return False
+    return bool({"match", "from_block", "where", "box", "section"} & rule.keys())
+
+
 def parse_intent(output: dict) -> dict:
     if not isinstance(output, dict) or type(output.get("action")) is not str or output["action"] not in ACTIONS:
         raise InvalidOutput("unsupported action")
@@ -100,14 +152,33 @@ def parse_intent(output: dict) -> dict:
     if action == "surgical_edit":
         fields |= {"base_version", "edit"}
         edit = output.get("edit")
-        if (type(output.get("base_version")) is not int or output["base_version"] < 1 or not isinstance(edit, dict)
-                or set(edit) - {"surface", "material", "width", "height", "floor_to_ceiling"}
-                or edit.get("surface") not in ("wall", "window", "roof") or type(edit.get("material")) is not str
-                or any(type(edit[name]) is not int or not 1 <= edit[name] <= 5 for name in ("width", "height") if name in edit)
-                or type(edit.get("floor_to_ceiling", False)) is not bool):
+        if type(output.get("base_version")) is not int or output["base_version"] < 1 or not isinstance(edit, dict):
             raise InvalidOutput("invalid local edit")
-        if edit["surface"] != "window" and set(edit) - {"surface", "material"}:
-            raise InvalidOutput("window dimensions on non-window edit")
+        surface = edit.get("surface")
+        if surface == "replace_blocks" or ("surface" not in edit and "replace_blocks" in edit):
+            if "replace_blocks" in edit:
+                if set(edit) - {"surface", "replace_blocks"}:
+                    raise InvalidOutput("invalid local edit")
+                rules = edit["replace_blocks"]
+                rule_list = rules if type(rules) is list else [rules]
+                if not rule_list or len(rule_list) > 32 or not all(_validate_replace_rule(r) for r in rule_list):
+                    raise InvalidOutput("invalid local edit")
+            elif not _validate_replace_rule(edit):
+                raise InvalidOutput("invalid local edit")
+        elif surface in ("wall", "window", "roof"):
+            if (
+                set(edit) - {"surface", "material", "width", "height", "floor_to_ceiling", "properties"}
+                or type(edit.get("material")) is not str
+                or not edit["material"].strip()
+                or any(type(edit[name]) is not int or not 1 <= edit[name] <= 5 for name in ("width", "height") if name in edit)
+                or type(edit.get("floor_to_ceiling", False)) is not bool
+                or ("properties" in edit and not _valid_props_dict(edit["properties"]))
+            ):
+                raise InvalidOutput("invalid local edit")
+            if surface != "window" and set(edit) - {"surface", "material", "properties"}:
+                raise InvalidOutput("window dimensions on non-window edit")
+        else:
+            raise InvalidOutput("invalid local edit")
     if "message" in output or action in ("chat", "clarify", "unsupported"):
         fields.add("message")
         if (type(output.get("message")) is not str or not output["message"].strip()
@@ -138,15 +209,17 @@ Use load_project with project_name when players ask to reproduce one, even if th
 An optional origin or rotation places that unchanged project on the requested site.
 Use list_projects for a catalog question and introduce the library briefly in the player's language.
 Use create_design with kind "voxel" for original designs: houses, bridges, pavilions, towers,
-and other shapes. changes contains name and modules. Each module has mode ("fill", "shell", "erase", "roof", "framing"),
-from and to (inclusive [x,y,z] local integer corners), block (registered block ID, null for erase),
+and other shapes. changes contains name and modules. Each module has mode ("fill", "shell", "erase",
+"roof", "roof_courses", "framing", "door", "window_group", "drop_to_ground", "curve", "field", or "replace_blocks"),
+from and to (inclusive [x,y,z] local integer corners; nullable only on replace_blocks), block (registered block ID, null for erase),
 and optional properties. Apply modules in order. A shell creates the six faces of a cuboid. Use
-erase to cut doors and openings after the wall modules. Floors, perimeter walls, log pillars,
+erase or door/window_group to cut doors and openings after the wall modules. Floors, perimeter walls, log pillars,
 windows, roof bands, porches and chimneys are independent modules. Example foundation module:
 {{"mode":"fill","from":[-3,0,-3],"to":[3,0,3],"block":"minecraft:stone_bricks"}}.
-Local north is negative Z. Keep upper blocks connected to supports. Build within the approved site
-and 96 modules. Use vanilla materials below and only modded materials advertised in available_mod_blocks.
-Stairs may set facing and half, slabs may set type, logs may set axis. Other properties can be omitted.
+Local north is negative Z. Keep upper blocks connected to supports, keep 2-3 blocks of stair headroom,
+avoid 1-block jump gaps on stairs/thresholds, keep doorways unobstructed, and support gravity blocks.
+Build within the approved site and 96 modules. Use vanilla materials below and only modded materials advertised in available_mod_blocks.
+Stairs may set facing, half, and shape (including straight and corner shapes); slabs may set type; logs may set axis; doors set facing/half/hinge.
 Vanilla palette: {", ".join(sorted(VANILLA_BLOCKS))}.
 {GRAMMAR_PROMPT}
 
@@ -157,13 +230,11 @@ For revision use revise_design, the visible kind and base_version, and keep its 
 Send a full replacement module list for a new shape, or set changes.overlay true to apply new modules
 on top of the existing shape. Legacy window_wall and cottage designs can keep their existing parameters
 when revised. For a simple new window wall you may also use window_wall.
-For changing this wall, this window, or the roof material of an existing design use surgical_edit
-with base_version and edit containing surface ("wall", "window", or "roof") and material (a
-supported Minecraft block ID). For windows only, optionally give width and height in blocks,
-and floor_to_ceiling for a full-height window. Use the provided gaze for indicating a wall or
-window; ask the player to point at the wall if no gaze is available. Do not propose replacement
-modules for a local edit. The existing footprint, orientation, openings outside that wall, and
-all unrelated parts remain in place.
+For local material or opening swaps on an existing design, prefer surgical_edit with base_version and edit:
+- Gaze-targeted surface ("wall", "window", or "roof") and material (supported block ID). For windows only,
+  optionally give width (1-5), height (1-5), and floor_to_ceiling. Use gaze for wall/window; ask the player to point if gaze is missing.
+- Selector-based surface "replace_blocks" with to_block (or material) and at least one filter (match wildcard/state like "*light_blue*glass*" or "id[k=v]", from_block, box, or where) plus optional properties—no gaze required.
+Do not propose full replacement modules for a local material swap. Unrelated parts remain in place.
 
 Available actions without a design: chat, clarify, unsupported, get_capabilities, get_world_context,
 get_build_status, get_construction_progress, get_material_status, preview_design, review_changes,
@@ -304,9 +375,9 @@ class FixtureProvider:
                     if missing else "材料够啦，我会分几趟把要用的搬过去。"}
         if re.search(r"能做什么|介绍一下|what can you|capabilities", text):
             return {"action": "get_capabilities"}
-        if re.search(r"还缺|缺多少|材料够|material shortage", text):
+        if re.search(r"还缺|缺多少|还差多少|还差什么|材料够|material shortage", text):
             return {"action": "get_material_status"}
-        if re.search(r"进度|施工状态|progress|status", text):
+        if re.search(r"进度|施工状态|建到哪|好了吗|完成了吗|多少步|progress|status", text):
             return {"action": "get_construction_progress"}
         if re.search(r"这里环境|施工范围|context", text):
             return {"action": "get_world_context"}

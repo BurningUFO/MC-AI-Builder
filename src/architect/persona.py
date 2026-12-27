@@ -105,12 +105,31 @@ def parse_world_digest(raw: Mapping[str, Any] | WorldDigest | None) -> WorldDige
         return None
 
 
+def describe_scan_scope(inventory: InventoryDigest | None) -> str:
+    """Describe the active inventory scan scope accurately without misstating site-wide supply."""
+    if inventory is not None:
+        if inventory.scan_scope == "preset":
+            return "预设隔离材料库"
+        if inventory.scan_scope == "authorized_supply_and_site" or inventory.includes_site_area:
+            return "已授权供料范围与施工选区箱子"
+    return "附近 16 格内已加载箱子"
+
+
 def inventory_digest_from_supply(supply: Mapping[str, Any] | None, *, scan_radius: int = 16) -> InventoryDigest | None:
     """Build a canonical InventoryDigest from Forge supply JSON or M11 inventory_snapshot.json."""
     if not isinstance(supply, Mapping):
         return None
     if supply.get("mode") == "preset":
-        return InventoryDigest(scan_radius=scan_radius, containers=0, warehouse_approved=True)
+        return InventoryDigest(
+            scan_radius=scan_radius,
+            containers=0,
+            warehouse_approved=True,
+            scan_scope="preset",
+            includes_site_area=False,
+            loaded_chunks_only=True,
+            scan_center=None,
+        )
+    approved = bool(supply.get("warehouse_approved", False))
     stocked_raw = supply.get("stocked_totals") or supply.get("warehouse_items") or {}
     stocked = {str(k): int(v) for k, v in stocked_raw.items() if isinstance(v, int) and v > 0}
     missing: dict[str, int] = {}
@@ -125,9 +144,23 @@ def inventory_digest_from_supply(supply: Mapping[str, Any] | None, *, scan_radiu
     if not missing and isinstance(supply.get("requirements"), Mapping):
         for item, row in supply["requirements"].items():
             if isinstance(row, Mapping):
+                item_key = str(item)
                 miss = row.get("missing", 0)
-                if isinstance(miss, int) and miss > 0:
-                    missing[str(item)] = miss
+                if not isinstance(miss, int) or miss <= 0:
+                    continue
+                if not approved and int(row.get("warehouse", 0) or 0) == 0 and stocked.get(item_key, 0) > 0:
+                    req = row.get("required")
+                    if isinstance(req, int) and req > 0:
+                        covered = (
+                            int(row.get("npc", 0) or 0)
+                            + int(row.get("craftable", 0) or 0)
+                            + stocked.get(item_key, 0)
+                        )
+                        miss = min(miss, max(0, req - covered))
+                    else:
+                        miss = max(0, miss - stocked.get(item_key, 0))
+                if miss > 0:
+                    missing[item_key] = miss
     explicit_deferrable = set(supply.get("deferrable_shortages") or supply.get("deliberate_furnishing_shortages") or ())
     deferrable = sorted(
         item for item in missing
@@ -136,10 +169,18 @@ def inventory_digest_from_supply(supply: Mapping[str, Any] | None, *, scan_radiu
     containers = supply.get("containers", supply.get("containers_count", 0))
     if not isinstance(containers, int) or containers < 0:
         containers = 0
-    approved = bool(supply.get("warehouse_approved", False))
     radius = supply.get("scan_radius", scan_radius)
     if not isinstance(radius, int) or radius < 1:
         radius = scan_radius
+    raw_center = supply.get("scan_center")
+    scan_center = (
+        tuple(raw_center)
+        if isinstance(raw_center, Sequence) and not isinstance(raw_center, (str, bytes)) and len(raw_center) == 3
+        else None
+    )
+    raw_scope = supply.get("scan_scope")
+    raw_includes_site = supply.get("includes_site_area")
+    raw_loaded_only = supply.get("loaded_chunks_only", True)
     try:
         return InventoryDigest(
             scan_radius=radius,
@@ -148,6 +189,10 @@ def inventory_digest_from_supply(supply: Mapping[str, Any] | None, *, scan_radiu
             stocked_totals=stocked,
             missing_totals=missing,
             deferrable_shortages=tuple(deferrable),
+            scan_scope=raw_scope if isinstance(raw_scope, str) else None,
+            includes_site_area=raw_includes_site if type(raw_includes_site) is bool else None,
+            loaded_chunks_only=raw_loaded_only if type(raw_loaded_only) is bool else True,
+            scan_center=scan_center,
         )
     except ValueError:
         return None
@@ -227,9 +272,12 @@ def inventory_design_guidance(
                      if any(k in item for k in ROOF_MATERIAL_HINTS)][:5]
     top_stocked = {item: count for item, count in ranked[:14]}
 
+    scope_label = describe_scan_scope(inventory)
     guidance: dict[str, Any] = {
-        "policy": "看米下锅：优先选用玩家16格内箱子已储备充裕的木石与屋面主材，紧缺软装独立成组便于后置或替代。",
+        "policy": f"看米下锅：优先选用{scope_label}已储备充裕的木石与屋面主材，紧缺软装独立成组便于后置或替代。",
         "scan_radius": inventory.scan_radius,
+        "scan_scope": inventory.scan_scope,
+        "includes_site_area": inventory.includes_site_area,
         "containers": inventory.containers,
         "stocked_highlights": top_stocked,
     }
@@ -269,17 +317,38 @@ def split_stocked_and_shortages(
     """Return (stocked_items, structural_shortages, deferrable_furnishing_shortages)."""
     inv = inventory or inventory_digest_from_supply(supply)
     rows = supply.get("requirements", {}) if isinstance(supply, Mapping) else {}
+    supply_approved = bool(supply.get("warehouse_approved")) if isinstance(supply, Mapping) else False
+    use_preview_stock = (
+        not supply_approved
+        and inv is not None
+        and not inv.warehouse_approved
+        and bool(inv.stocked_totals)
+    )
     stocked_items: list[tuple[str, int]] = []
     structural_short: list[tuple[str, int]] = []
     deferrable_short: list[tuple[str, int]] = []
 
     if isinstance(rows, Mapping) and rows:
+        seen_stocked: set[str] = set()
         for item, row in sorted(rows.items()):
             if not isinstance(row, Mapping):
                 continue
             req = int(row.get("required", 0) or 0)
             miss = int(row.get("missing", 0) or 0)
-            have = int(row.get("warehouse", 0) or 0) + int(row.get("npc", 0) or 0) + int(row.get("craftable", 0) or 0)
+            wh = int(row.get("warehouse", 0) or 0)
+            npc = int(row.get("npc", 0) or 0)
+            craftable = int(row.get("craftable", 0) or 0)
+            if use_preview_stock and inv is not None and wh == 0:
+                preview_wh = inv.stocked_totals.get(item, 0)
+                have = preview_wh + npc + craftable
+                if item in inv.missing_totals:
+                    miss = inv.missing_totals[item]
+                elif req > 0:
+                    miss = min(miss, max(0, req - have))
+                else:
+                    miss = max(0, miss - preview_wh)
+            else:
+                have = wh + npc + craftable
             if miss > 0:
                 if (inv and item in inv.deferrable_shortages) or is_deferrable_furnishing(item):
                     deferrable_short.append((item, miss))
@@ -287,6 +356,11 @@ def split_stocked_and_shortages(
                     structural_short.append((item, miss))
             elif req > 0 or have > 0:
                 stocked_items.append((item, req or have))
+                seen_stocked.add(item)
+        if use_preview_stock and inv is not None and not stocked_items:
+            for item, count in sorted(inv.stocked_totals.items(), key=lambda kv: (-kv[1], kv[0])):
+                if count > 0 and item not in seen_stocked and item not in inv.missing_totals:
+                    stocked_items.append((item, count))
     elif inv is not None:
         for item, count in sorted(inv.stocked_totals.items(), key=lambda kv: (-kv[1], kv[0])):
             if count > 0 and item not in inv.missing_totals:
@@ -451,12 +525,17 @@ def build_supply_envelope(
                         hover_text=f"用库存充裕的 {short_item_name(substitute)} 替代 {short_item_name(primary_missing)}",
                     )
                 )
+    rescan_hover = (
+        "把补齐的材料放进已授权供料区或施工选区箱子后重新盘点"
+        if (inv is not None and (inv.scan_scope == "authorized_supply_and_site" or inv.includes_site_area))
+        else "把补齐的材料放进附近 16 格内已加载箱子后重新盘点"
+    )
     buttons.append(
         ChatActionButton(
             ChatActionKind.RESCAN_SUPPLY,
             "补料后重扫箱子",
             style="secondary",
-            hover_text="把补齐的材料放进附近 16 格箱子后重新盘点",
+            hover_text=rescan_hover,
         )
     )
     return ChatActionEnvelope(
@@ -502,40 +581,58 @@ def compose_progress_reply(job: Mapping[str, Any] | None, world_digest: WorldDig
     return text
 
 
+_NON_FAILURE_EVENTS = frozenset({
+    "construction", "approved", "revision_approved", "resumed", "resume_checkpoint",
+    "player_hint", "materials_changed", "site_changed", "action_failed",
+})
+
+
 def normalize_blocker_category(task_or_offer: Mapping[str, Any] | None) -> str:
     """Map raw Forge stall/failure codes at a cursor to a canonical root-cause category."""
     if not isinstance(task_or_offer, Mapping):
         return "general_blocker"
     task = task_or_offer.get("task") if isinstance(task_or_offer.get("task"), Mapping) else task_or_offer
     failure = task.get("last_failure") if isinstance(task.get("last_failure"), Mapping) else {}
-    raw_candidates = [
-        str(failure.get("operation") or ""),
-        str(failure.get("blocker_reason") or ""),
-        str(failure.get("reason") or ""),
-        str(task.get("reason") or ""),
-        str(task_or_offer.get("reason") or ""),
-        str(task_or_offer.get("event") or ""),
+    operation = str(failure.get("operation") or "").strip().lower()
+    raw_event = str(task_or_offer.get("event") or "").strip()
+    event_reason = ""
+    if raw_event.lower().startswith("failure:"):
+        suffix = raw_event.split(":", 1)[1].strip()
+        if suffix and not suffix.isdigit():
+            event_reason = suffix
+    elif raw_event and raw_event.lower() not in _NON_FAILURE_EVENTS:
+        event_reason = raw_event
+
+    reason_candidates = [
+        str(task.get("reason") or "").strip(),
+        str(task_or_offer.get("reason") or "").strip(),
+        str(failure.get("reason") or "").strip(),
+        str(failure.get("blocker_reason") or "").strip(),
+        event_reason,
     ]
-    joined = " ".join(raw_candidates).lower()
-    if any(tok in joined for tok in ("scaffold_cleanup", "remove_scaffold", "scaffold_route", "scaffold_aim")):
-        return "scaffold_blocker"
+    joined = " ".join([operation, *(c.lower() for c in reason_candidates if c)])
     if any(tok in joined for tok in (
         "awaiting_materials", "out_of_material", "out_of_tool", "scaffold_material",
         "warehouse_unreachable", "workstation_unreachable", "workshop_inventory", "material_preparation_timeout",
     )):
         return "supply_shortage"
     if any(tok in joined for tok in (
+        "scaffold_cleanup", "remove_scaffold", "scaffold_route", "scaffold_aim", "scaffold_descent",
+    )):
+        return "scaffold_blocker"
+    if any(tok in joined for tok in (
         "protected_facility", "protected_area", "outside_effect", "outside_worksite",
-        "outside_approved_area", "hazardous_terrain", "unsafe_interaction", "terrain_clearance_changed",
+        "outside_approved_area", "terrain_effect_outside_scope", "hazardous_terrain",
+        "unsafe_interaction", "terrain_clearance_changed",
     )):
         return "site_protection"
     if any(tok in joined for tok in (
         "no_reachable_placement_stance", "no_reachable_break_stance", "placement_stalled",
         "navigation_timeout", "planning_blocked", "planning_group_no_stance", "planning_stance_changed",
-        "survey_unreachable", "waiting_for_space", "failure:",
+        "survey_unreachable", "waiting_for_space",
     )):
         return "reach_or_stance"
-    for candidate in raw_candidates:
+    for candidate in reason_candidates:
         if candidate:
             return candidate[:48]
     return "general_blocker"
@@ -549,18 +646,38 @@ def compose_blocker_envelope(
     processed: int = 0,
     total: int = 0,
     has_deferrable_shortage: bool = False,
+    placed: int | None = None,
+    target_count: int | None = None,
+    phase: BuildPhase | str | None = None,
+    coord: Sequence[int] | None = None,
+    missing_items: str = "",
 ) -> ChatActionEnvelope:
     """Coalesce a stuck-cursor stall into ONE calm site diagnosis + clickable action buttons (<=240 chars)."""
     cleaned = (model_message or "").strip()
-    progress_tag = f"（进度 {processed}/{total}）" if total > 0 else ""
+    if isinstance(placed, int) and isinstance(target_count, int) and target_count > 0:
+        progress_tag = f"（已落位 {placed}/{target_count} 格，工序 {processed}/{total}）" if total > 0 else f"（已落位 {placed}/{target_count} 格）"
+    elif total > 0:
+        progress_tag = f"（进度 {processed}/{total}）"
+    else:
+        progress_tag = ""
+    phase_note = ""
+    if phase is not None:
+        try:
+            parsed_phase = BuildPhase.parse(phase)
+            phase_note = f"{PHASE_LABELS.get(parsed_phase, parsed_phase.value)}"
+        except ValueError:
+            phase_note = str(phase)
+    coord_note = f" 坐标 {tuple(coord)}" if isinstance(coord, Sequence) and not isinstance(coord, (str, bytes)) and len(coord) == 3 else ""
+    missing_note = f"（待补：{missing_items}）" if missing_items else ""
+    prefix = f"{phase_note}" if phase_note else "现场"
     default_diagnoses = {
-        "scaffold_blocker": f"现场临时脚手架回收路线受阻{progress_tag}，我已在当前位置安全停稳，你清理阻挡或点按钮后我再继续。",
-        "reach_or_stance": f"这处构件落位站脚点暂不可达{progress_tag}，我先停在当前工序等你拍板调整或继续。",
-        "supply_shortage": f"当前工序材料暂未备齐{progress_tag}，补进 16 格内箱子或跳过非承重软装即可继续。",
-        "site_protection": f"前方紧邻受保护设施或边界{progress_tag}，我已停下避让，请确认方案后再继续。",
+        "scaffold_blocker": f"{prefix}临时脚手架回收受阻{coord_note}{progress_tag}，已在安全位停稳；清理阻挡后点继续即可。",
+        "reach_or_stance": f"{prefix}当前构件{coord_note}落位站脚点暂不可达{progress_tag}，已停在当前工序等你调整或继续。",
+        "supply_shortage": f"{prefix}当前工序材料或工具暂未备齐{missing_note}{progress_tag}，补进供料箱或跳过非承重软装即可继续。",
+        "site_protection": f"{prefix}目标位{coord_note}紧邻受保护设施或选区边界{progress_tag}，已停工避让，请确认方案后再继续。",
     }
     reply = cleaned if cleaned else default_diagnoses.get(
-        category, f"施工在当前节点暂停等待确认{progress_tag}，请选择下一步操作。"
+        category, f"{prefix}施工在当前节点{coord_note}暂停等待确认{progress_tag}，请选择下一步操作。"
     )
     reply = reply[:235]
     buttons: list[ChatActionButton] = []
@@ -577,9 +694,9 @@ def compose_blocker_envelope(
         buttons.append(
             ChatActionButton(
                 ChatActionKind.RESCAN_SUPPLY,
-                "重扫附近供料箱",
+                "重扫供料箱",
                 style="secondary",
-                hover_text="重新盘点 16 格内箱子",
+                hover_text="重新盘点已授权供料区或附近 16 格箱子",
             )
         )
     buttons.append(

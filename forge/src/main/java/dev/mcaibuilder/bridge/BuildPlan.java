@@ -46,7 +46,7 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
     }
 
     static final List<String> WOOD_FAMILIES = List.of("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry");
-    static final boolean LEGACY_EXECUTION = "1".equals(System.getenv("MC_AI_BUILDER_LEGACY_EXECUTOR"));
+    static final boolean LEGACY_EXECUTION = false;
     private static final String QUARK_STAIR = "quark:red_shingles_stairs";
     static final Comparator<BlockPos> BUILD_ORDER = Comparator.<BlockPos>comparingInt(BlockPos::getY)
             .thenComparingInt(BlockPos::getZ).thenComparingInt(BlockPos::getX);
@@ -57,17 +57,22 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
             .thenComparing(target -> QUARK_STAIR.equals(ForgeRegistries.BLOCKS.getKey(target.state().getBlock()).toString()))
             .thenComparing(Target::world, BUILD_ORDER);
 
-    record Target(BlockPos local, BlockPos world, BlockState state, Item item, boolean replica, StepContract stepContract) {
+    record Target(BlockPos local, BlockPos world, BlockState state, Item item, boolean replica,
+                  StepContract stepContract, boolean explicitContract) {
         Target {
             stepContract = stepContract == null ? StepContract.DEFAULT : stepContract;
         }
 
+        Target(BlockPos local, BlockPos world, BlockState state, Item item, boolean replica, StepContract stepContract) {
+            this(local, world, state, item, replica, stepContract, false);
+        }
+
         Target(BlockPos local, BlockPos world, BlockState state, Item item, boolean replica) {
-            this(local, world, state, item, replica, StepContract.DEFAULT);
+            this(local, world, state, item, replica, StepContract.DEFAULT, false);
         }
 
         Target(BlockPos local, BlockPos world, BlockState state, Item item) {
-            this(local, world, state, item, false, StepContract.DEFAULT);
+            this(local, world, state, item, false, StepContract.DEFAULT, false);
         }
 
         boolean upper() {
@@ -340,7 +345,7 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
             }
             boolean hasExplicit = schema >= PlanContract.SCHEMA_V2
                     && (action.has("phase") || action.has("cluster_id") || action.has("defer_on_shortage"));
-            Target target = new Target(local, world, state, item, replica, stepContract);
+            Target target = new Target(local, world, state, item, replica, stepContract, hasExplicit);
             targets.add(target);
             explicitContracts.add(hasExplicit);
             byPosition.put(world, target);
@@ -403,7 +408,10 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
             Map<BlockPos, Target> updatedByPos = new LinkedHashMap<>(scheduled.size() * 2);
             for (PhaseClusterScheduler.ScheduledTarget st : scheduled) {
                 Target orig = targets.get(st.originalIndex());
-                Target updated = new Target(orig.local(), orig.world(), orig.state(), orig.item(), orig.replica(), st.contract());
+                Target updated = new Target(
+                        orig.local(), orig.world(), orig.state(), orig.item(), orig.replica(),
+                        st.contract(), orig.explicitContract()
+                );
                 reordered.add(updated);
                 updatedByPos.put(updated.world(), updated);
             }
@@ -416,6 +424,48 @@ record BuildPlan(UUID id, String buildingId, int version, BlockPos origin, Rotat
                 data.has("localized") && data.get("localized").getAsBoolean(), project,
                 parsedTerrain,
                 schema);
+    }
+
+    BuildPlan withLiveTerrainSchedule(java.util.function.Predicate<SimPos> explicitTerrainSupport) {
+        if (LEGACY_EXECUTION || explicitTerrainSupport == null || targets.isEmpty()) {
+            return this;
+        }
+        List<PhaseClusterScheduler.SimTarget> simInputs = new ArrayList<>(targets.size());
+        for (int i = 0; i < targets.size(); i++) {
+            Target t = targets.get(i);
+            SimBlockState simState = SimBlockState.fromJson(Wire.state(t.state()));
+            simInputs.add(new PhaseClusterScheduler.SimTarget(
+                    i,
+                    new SimPos(t.local().getX(), t.local().getY(), t.local().getZ()),
+                    new SimPos(t.world().getX(), t.world().getY(), t.world().getZ()),
+                    simState,
+                    t.stepContract(),
+                    t.explicitContract()
+            ));
+        }
+        Set<SimPos> fndSet = new HashSet<>();
+        List<SimPos> landList = new ArrayList<>();
+        if (terrain != null) {
+            terrain.foundation().forEach(p -> fndSet.add(new SimPos(p.getX(), p.getY(), p.getZ())));
+            terrain.landings().forEach(p -> landList.add(new SimPos(p.getX(), p.getY(), p.getZ())));
+        }
+        List<PhaseClusterScheduler.ScheduledTarget> scheduled = PhaseClusterScheduler.schedule(
+                simInputs, fndSet, landList, explicitTerrainSupport
+        );
+        List<Target> reordered = new ArrayList<>(scheduled.size());
+        Map<BlockPos, Target> updatedByPos = new LinkedHashMap<>(scheduled.size() * 2);
+        for (PhaseClusterScheduler.ScheduledTarget st : scheduled) {
+            Target orig = targets.get(st.originalIndex());
+            Target updated = new Target(
+                    orig.local(), orig.world(), orig.state(), orig.item(), orig.replica(),
+                    st.contract(), orig.explicitContract()
+            );
+            reordered.add(updated);
+            updatedByPos.put(updated.world(), updated);
+        }
+        return new BuildPlan(id, buildingId, version, origin, rotation, modelHash,
+                List.copyOf(reordered), Map.copyOf(updatedByPos), worldBounds,
+                lighting, localized, sourceProject, terrain, schemaVersion);
     }
 
     static UUID id(JsonObject data, String key) {

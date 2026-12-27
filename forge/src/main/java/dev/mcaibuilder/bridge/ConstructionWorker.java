@@ -67,6 +67,10 @@ interface ConstructionWorker {
 
     void tickLife(boolean idle);
 
+    default void tickMotion() {}
+
+    default void setUpcomingTargets(List<BlockPos> targets) {}
+
     void celebrate(BuildSite.Box bounds);
 
     void mentionSupply();

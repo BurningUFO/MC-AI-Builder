@@ -39,9 +39,14 @@ COTTAGE_ROOFS = ("minecraft:spruce_planks", "minecraft:dark_oak_planks", "minecr
                  "minecraft:stone_brick_slab", QUARK_ROOF)
 INTERIORS = ("bench", "bench_and_table", "open")
 ROTATION = {"north": 0, "east": 90, "south": 180, "west": 270}
+STAIR_SHAPES = ("straight", "inner_left", "inner_right", "outer_left", "outer_right")
 
 
 class DesignError(ValueError):
+    pass
+
+
+class SpatialLintError(DesignError):
     pass
 
 
@@ -463,14 +468,7 @@ class VoxelDesign:
                     if extra_blk is not None and (not isinstance(extra_blk, str) or extra_blk not in materials):
                         raise DesignError(f"窗台或窗楣材料 {extra_blk} 不在当前可用材料表中。")
                 glaze_props = {} if allow_air else normalized_props(block, properties)
-                sill_props = (
-                    normalized_props(sill_blk, {"type": "top"} if sill_blk.endswith("_slab") else {})
-                    if sill_blk is not None else None
-                )
-                lintel_props = (
-                    normalized_props(lintel_blk, {"type": "bottom"} if lintel_blk.endswith("_slab") else {})
-                    if lintel_blk is not None else None
-                )
+                win_facing = module.get("facing") or properties.get("facing")
                 try:
                     placements, erased = self.generate_window_group(
                         (low, high),
@@ -482,9 +480,8 @@ class VoxelDesign:
                         margin=module.get("margin", 1),
                         sill_block=sill_blk,
                         lintel_block=lintel_blk,
+                        facing=win_facing,
                         properties=glaze_props,
-                        sill_properties=sill_props,
-                        lintel_properties=lintel_props,
                     )
                 except ValueError as error:
                     raise DesignError(str(error)) from error
@@ -493,7 +490,8 @@ class VoxelDesign:
                     if ownership is not None:
                         ownership[point] = index
                 for point, (mat, st) in placements.items():
-                    model.place(point, mat, **st)
+                    full_st = {} if (allow_air and mat == block) else normalized_props(mat, st)
+                    model.place(point, mat, **full_st)
                     if ownership is not None:
                         ownership[point] = index
             elif mode == "replace_blocks":
@@ -526,7 +524,7 @@ class VoxelDesign:
                     else:
                         carried = dict(properties)
                         old_pr = dict(blk.state.properties)
-                        for k in ("facing", "half", "shape", "type", "axis", "hinge", "open", "powered", "hanging"):
+                        for k in ("facing", "half", "shape", "type", "axis", "hinge", "open", "powered", "hanging", "waterlogged"):
                             if k in old_pr and k not in carried:
                                 try:
                                     self.block_properties(block, {**carried, k: old_pr[k]}, available_mod_blocks=available_mod_blocks)
@@ -572,7 +570,7 @@ class VoxelDesign:
             choices["axis"] = ("y", "x", "z")
         if block.endswith("_stairs"):
             choices.update(facing=("north", "east", "south", "west"),
-                           half=("bottom", "top"), shape=("straight",), waterlogged=("false",))
+                           half=("bottom", "top"), shape=STAIR_SHAPES, waterlogged=("false",))
         if block.endswith("_door"):
             choices.update(facing=("north", "east", "south", "west"), half=("lower", "upper"),
                            hinge=("left", "right"), open=("false",), powered=("false",))
@@ -590,6 +588,10 @@ class VoxelDesign:
                 "half": ("bottom", "top", "lower", "upper"),
                 "type": ("bottom", "top", "double"),
                 "hanging": ("false", "true"),
+                "hinge": ("left", "right"),
+                "open": ("false", "true"),
+                "powered": ("false", "true"),
+                "shape": STAIR_SHAPES,
                 "waterlogged": ("false", "true"),
             }
             choices.update({key: optional[key] for key in supplied.keys() & optional.keys() if key not in choices})

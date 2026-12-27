@@ -21,7 +21,7 @@ from src.architect.codex_sdk import (
     safety_options, sdk_config, summarize_config,
 )
 from src.architect.design import (COTTAGE_ROOFS, COTTAGE_SIZES, DESIGNS, ENTRIES, GLASS, INTERIORS,
-                                  MASONRY, ROOFS, ROOF_FORMS, STYLES, WINDOW_LAYOUTS, WOODS)
+                                  MASONRY, MODULE_MODES, ROOFS, ROOF_FORMS, STYLES, WINDOW_LAYOUTS, WOODS)
 from src.architect.observations import rgb_png
 from src.architect.telemetry import model_turn
 from src.architect.providers import (ACTIONS, PROMPT, TASK_TOPICS, WORK_STRATEGIES, InvalidOutput,
@@ -30,6 +30,7 @@ from src.architect.providers import _bad_constant, _unique_pairs
 from src.architect.grammar import LIGHTING, ROOF_STYLES
 from src.architect.scene import SCENE_SCHEMA, VISION_PROMPT, decode_scene, scene_context_message
 from src.architect import feedback, survey, terrain_design
+from src.core.roof import COURSE_STYLES
 from src.renderers.revision_preview import resolve_render_mode
 
 DEFAULT_MODEL = "gpt-6.2-sol"
@@ -44,7 +45,8 @@ CONTEXT_KEYS = (
     "message", "dimension", "position", "facing", "suggested_origin", "approved_area",
     "ground_near_anchor", "fixed_site", "construction", "design", "supply", "available_mod_blocks",
     "phase", "event", "sites", "gaze", "workspace_projects", "task", "work", "tool_results",
-    "world_digest", "inventory_guidance", "history_summary",
+    "world_digest", "inventory_guidance", "shortage_advice", "situational_digest",
+    "history_summary", "validation",
 )
 NON_TOOL_ITEMS = {"userMessage", "agentMessage", "reasoning", "functionCallOutput", "contextCompaction"}
 
@@ -62,19 +64,49 @@ DESIGN_FIELDS = {
                            ("interior", INTERIORS), ("roof", tuple(dict.fromkeys((*ROOFS, *COTTAGE_ROOFS)))))},
 }
 POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3}
+NULLABLE_POINT = {"anyOf": [POINT, {"type": "null"}]}
+STRING_OR_ARRAY = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}, {"type": "null"}]}
+ALL_ROOF_STYLES = tuple(dict.fromkeys((*ROOF_STYLES, *COURSE_STYLES)))
+BLOCK_PROPERTY_FIELDS = {
+    key: {"type": ["string", "null"]}
+    for key in ("axis", "facing", "half", "type", "hanging", "hinge", "open", "powered", "shape", "waterlogged")
+}
+BLOCK_PROPERTIES_SCHEMA = {
+    "type": ["object", "null"],
+    "properties": BLOCK_PROPERTY_FIELDS,
+    "required": list(BLOCK_PROPERTY_FIELDS),
+    "additionalProperties": False,
+}
 MODULE_FIELDS = {
-    "mode": {"type": "string", "enum": ["fill", "shell", "erase", "roof", "framing"]},
-    "from": POINT, "to": POINT,
-    "style": {"type": ["string", "null"], "enum": [*ROOF_STYLES, None]},
-    "overhang": {"type": ["integer", "null"]},
-    "ridge_axis": {"type": ["string", "null"], "enum": ["x", "z", None]},
-    "spacing": {"type": ["integer", "null"]},
+    "mode": {"type": "string", "enum": list(MODULE_MODES)},
+    "from": NULLABLE_POINT,
+    "to": NULLABLE_POINT,
     "block": {"type": ["string", "null"]},
-    "properties": {
-        "type": ["object", "null"],
-        "properties": {key: {"type": ["string", "null"]} for key in ("axis", "facing", "half", "type", "hanging")},
-        "required": ["axis", "facing", "half", "type", "hanging"], "additionalProperties": False,
-    },
+    "properties": BLOCK_PROPERTIES_SCHEMA,
+    "style": {"type": ["string", "null"], "enum": [*ALL_ROOF_STYLES, None]},
+    "overhang": {"type": ["integer", "null"], "enum": [0, 1, 2, None]},
+    "ridge_axis": {"type": ["string", "null"], "enum": ["x", "z", None]},
+    "pitch": {"type": ["integer", "null"], "enum": [1, 2, 3, 4, None]},
+    "spacing": {"type": ["integer", "null"]},
+    "hollow": {"type": ["boolean", "null"]},
+    "connect_steps": {"type": ["boolean", "null"]},
+    "drop_to_ground": {"type": ["boolean", "null"]},
+    "facing": {"type": ["string", "null"], "enum": ["north", "east", "south", "west", None]},
+    "hinge": {"type": ["string", "null"], "enum": ["left", "right", None]},
+    "backing_block": {"type": ["string", "null"]},
+    "height_expr": {"type": ["string", "null"]},
+    "where": {"type": ["string", "null"]},
+    "control_a": NULLABLE_POINT,
+    "control_b": NULLABLE_POINT,
+    "width": {"type": ["integer", "null"], "enum": [1, 2, 3, 4, 5, 6, 7, 8, None]},
+    "height": {"type": ["integer", "null"], "enum": [1, 2, 3, 4, 5, 6, 7, 8, None]},
+    "vertical_spacing": {"type": ["integer", "null"], "enum": [*range(2, 17), None]},
+    "margin": {"type": ["integer", "null"], "enum": [*range(0, 9), None]},
+    "sill_block": {"type": ["string", "null"]},
+    "lintel_block": {"type": ["string", "null"]},
+    "match": STRING_OR_ARRAY,
+    "from_block": {"type": ["string", "null"]},
+    "section": STRING_OR_ARRAY,
 }
 INTENT_DESIGN_FIELDS = {
     **DESIGN_FIELDS,
@@ -86,11 +118,25 @@ INTENT_DESIGN_FIELDS = {
         "required": list(MODULE_FIELDS), "additionalProperties": False,
     }},
 }
+EDIT_BOX = {
+    "anyOf": [
+        {"type": "object", "properties": {"from": POINT, "to": POINT},
+         "required": ["from", "to"], "additionalProperties": False},
+        {"type": "null"},
+    ]
+}
 EDIT_FIELDS = {
-    "surface": {"type": "string", "enum": ["wall", "window", "roof"]},
-    "material": {"type": "string"},
-    "width": {"type": ["integer", "null"]},
-    "height": {"type": ["integer", "null"]},
+    "surface": {"type": "string", "enum": ["wall", "window", "roof", "replace_blocks"]},
+    "material": {"type": ["string", "null"]},
+    "to_block": {"type": ["string", "null"]},
+    "match": STRING_OR_ARRAY,
+    "from_block": {"type": ["string", "null"]},
+    "where": {"type": ["string", "null"]},
+    "section": STRING_OR_ARRAY,
+    "box": EDIT_BOX,
+    "properties": BLOCK_PROPERTIES_SCHEMA,
+    "width": {"type": ["integer", "null"], "enum": [1, 2, 3, 4, 5, None]},
+    "height": {"type": ["integer", "null"], "enum": [1, 2, 3, 4, 5, None]},
     "floor_to_ceiling": {"type": ["boolean", "null"]},
 }
 FIELDS = {
@@ -270,11 +316,38 @@ def decode_intent(output: str) -> dict:
             if set(normalized["changes"]) - INTENT_DESIGN_FIELDS.keys():
                 raise ValueError("Unexpected building fields")
             normalized["changes"] = {key: value for key, value in normalized["changes"].items() if value is not None}
-            for module in normalized["changes"].get("modules", ()):
-                if isinstance(module.get("properties"), dict):
-                    module["properties"] = {key: value for key, value in module["properties"].items() if value is not None}
+            if "modules" in normalized["changes"]:
+                raw_modules = normalized["changes"]["modules"]
+                if type(raw_modules) is not list:
+                    raise ValueError("Modules must be a list")
+                cleaned_modules = []
+                for raw_mod in raw_modules:
+                    if not isinstance(raw_mod, dict) or set(raw_mod) - MODULE_FIELDS.keys():
+                        raise ValueError("Unexpected module fields")
+                    mod = {key: value for key, value in raw_mod.items() if value is not None}
+                    if "properties" in mod:
+                        if not isinstance(mod["properties"], dict) or set(mod["properties"]) - BLOCK_PROPERTY_FIELDS.keys():
+                            raise ValueError("Unexpected module property fields")
+                        props = {key: value for key, value in mod["properties"].items() if value is not None}
+                        if props:
+                            mod["properties"] = props
+                        else:
+                            mod.pop("properties", None)
+                    cleaned_modules.append(mod)
+                normalized["changes"]["modules"] = cleaned_modules
         if isinstance(normalized.get("edit"), dict):
-            normalized["edit"] = {key: value for key, value in normalized["edit"].items() if value is not None}
+            if set(normalized["edit"]) - EDIT_FIELDS.keys():
+                raise ValueError("Unexpected edit fields")
+            edit_clean = {key: value for key, value in normalized["edit"].items() if value is not None}
+            if "properties" in edit_clean:
+                if not isinstance(edit_clean["properties"], dict) or set(edit_clean["properties"]) - BLOCK_PROPERTY_FIELDS.keys():
+                    raise ValueError("Unexpected edit property fields")
+                props = {key: value for key, value in edit_clean["properties"].items() if value is not None}
+                if props:
+                    edit_clean["properties"] = props
+                else:
+                    edit_clean.pop("properties", None)
+            normalized["edit"] = edit_clean
         return parse_intent(normalized)
     except (AttributeError, TypeError, ValueError, RecursionError):
         raise InvalidOutput("Invalid structured Codex intent") from None

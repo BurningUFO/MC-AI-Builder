@@ -295,8 +295,9 @@ public final class InMemoryVoxelWorld implements VoxelWorldView {
     public boolean canTravelAt(SimPos pos) {
         SimPos aMin = areaMin();
         SimPos aMax = areaMax();
+        int topStandingHeadY = (areaBoundsMax != null) ? Math.min(max.y(), aMax.y() + 2) : aMax.y();
         boolean inArea = pos.x() >= aMin.x() && pos.x() <= aMax.x()
-                && pos.y() >= aMin.y() && pos.y() <= aMax.y() + 3
+                && pos.y() >= aMin.y() && pos.y() <= topStandingHeadY
                 && pos.z() >= aMin.z() && pos.z() <= aMax.z();
         if (inArea) {
             return true;

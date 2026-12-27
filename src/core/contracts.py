@@ -239,6 +239,10 @@ class InventoryDigest:
     stocked_totals: dict[str, int] = field(default_factory=dict)
     missing_totals: dict[str, int] = field(default_factory=dict)
     deferrable_shortages: tuple[str, ...] = ()
+    scan_scope: str | None = None
+    includes_site_area: bool | None = None
+    loaded_chunks_only: bool = True
+    scan_center: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         _require_int(self.scan_radius, "scan_radius", minimum=1)
@@ -251,6 +255,20 @@ class InventoryDigest:
             raise ValueError("deferrable_shortages must be a sequence of item IDs.")
         cleaned = tuple(sorted({_require_safe_token(item, "deferrable_shortages item") for item in self.deferrable_shortages}))
         object.__setattr__(self, "deferrable_shortages", cleaned)
+        default_scope = "authorized_supply_and_site" if self.warehouse_approved else "nearby_radius"
+        resolved_scope = default_scope if self.scan_scope is None else _require_safe_token(self.scan_scope, "scan_scope")
+        object.__setattr__(self, "scan_scope", resolved_scope)
+        resolved_includes_site = self.warehouse_approved if self.includes_site_area is None else self.includes_site_area
+        if type(resolved_includes_site) is not bool:
+            raise ValueError("includes_site_area must be a boolean.")
+        object.__setattr__(self, "includes_site_area", resolved_includes_site)
+        if type(self.loaded_chunks_only) is not bool:
+            raise ValueError("loaded_chunks_only must be a boolean.")
+        if self.scan_center is not None:
+            if isinstance(self.scan_center, (str, bytes)) or not isinstance(self.scan_center, Sequence) or len(self.scan_center) != 3:
+                raise ValueError("scan_center must contain 3 integers when present.")
+            center = tuple(_require_int(axis, f"scan_center[{idx}]") for idx, axis in enumerate(self.scan_center))
+            object.__setattr__(self, "scan_center", center)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -260,19 +278,29 @@ class InventoryDigest:
             "stocked_totals": dict(self.stocked_totals),
             "missing_totals": dict(self.missing_totals),
             "deferrable_shortages": list(self.deferrable_shortages),
+            "scan_scope": self.scan_scope,
+            "includes_site_area": self.includes_site_area,
+            "loaded_chunks_only": self.loaded_chunks_only,
+            "scan_center": list(self.scan_center) if self.scan_center is not None else None,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "InventoryDigest":
         if not isinstance(data, Mapping):
             raise ValueError("InventoryDigest must be a mapping.")
+        approved = data.get("warehouse_approved", False)
+        raw_center = data.get("scan_center")
         return cls(
             scan_radius=data.get("scan_radius", 16),
             containers=data.get("containers", 0),
-            warehouse_approved=data.get("warehouse_approved", False),
+            warehouse_approved=approved,
             stocked_totals=data.get("stocked_totals", {}),
             missing_totals=data.get("missing_totals", {}),
             deferrable_shortages=tuple(data.get("deferrable_shortages", ())),
+            scan_scope=data.get("scan_scope"),
+            includes_site_area=data.get("includes_site_area"),
+            loaded_chunks_only=data.get("loaded_chunks_only", True),
+            scan_center=tuple(raw_center) if raw_center is not None else None,
         )
 
 

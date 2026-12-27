@@ -1,6 +1,7 @@
 package dev.mcaibuilder.bridge;
 
 import com.google.gson.JsonObject;
+import dev.mcaibuilder.bridge.contracts.BuildPhase;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -28,9 +29,20 @@ import java.util.UUID;
 
 final class Warehouse {
     private static final int RADIUS = 16;
-    private static final int TRIP_ITEMS = 48;
-    private static final Set<Item> TOOLS = Set.of(Items.IRON_AXE, Items.IRON_PICKAXE, Items.IRON_SHOVEL, Items.SHEARS,
-            Items.STONE_AXE, Items.STONE_PICKAXE, Items.STONE_SHOVEL);
+    private static final int TRIP_ITEMS = 1792;
+    private static final int FETCH_LOOKAHEAD_STEPS = 1400;
+    private static final int MAX_ITEM_PER_TRIP = 640;
+    private static final int NEXT_PHASE_ITEMS = 192;
+    private static final int RESERVED_UTILITY_SLOTS = 4;
+
+    private static final class Tools {
+        private static final Set<Item> ALL = Set.of(Items.IRON_AXE, Items.IRON_PICKAXE, Items.IRON_SHOVEL, Items.SHEARS,
+                Items.STONE_AXE, Items.STONE_PICKAXE, Items.STONE_SHOVEL);
+    }
+
+    private static Set<Item> tools() {
+        return Tools.ALL;
+    }
 
     private Warehouse() {}
 
@@ -64,6 +76,10 @@ final class Warehouse {
     }
 
     static List<Stock> scan(ServerLevel level, BuildSite site, Source source) {
+        return scan(level, site, source, true);
+    }
+
+    static List<Stock> scan(ServerLevel level, BuildSite site, Source source, boolean includeSiteArea) {
         ServerPlayer owner = source == null ? null : level.getServer().getPlayerList().getPlayer(source.owner());
         if (owner == null || owner.serverLevel() != level) {
             return List.of();
@@ -72,10 +88,14 @@ final class Warehouse {
         int view = level.getServer().getPlayerList().getViewDistance() + 2;
         int playerX = owner.blockPosition().getX() >> 4;
         int playerZ = owner.blockPosition().getZ() >> 4;
-        int minX = Math.max(playerX - view, Math.min(center.getX() - RADIUS, site.area().min().getX()) >> 4);
-        int maxX = Math.min(playerX + view, Math.max(center.getX() + RADIUS, site.area().max().getX()) >> 4);
-        int minZ = Math.max(playerZ - view, Math.min(center.getZ() - RADIUS, site.area().min().getZ()) >> 4);
-        int maxZ = Math.min(playerZ + view, Math.max(center.getZ() + RADIUS, site.area().max().getZ()) >> 4);
+        int boundMinX = includeSiteArea ? Math.min(center.getX() - RADIUS, site.area().min().getX()) : center.getX() - RADIUS;
+        int boundMaxX = includeSiteArea ? Math.max(center.getX() + RADIUS, site.area().max().getX()) : center.getX() + RADIUS;
+        int boundMinZ = includeSiteArea ? Math.min(center.getZ() - RADIUS, site.area().min().getZ()) : center.getZ() - RADIUS;
+        int boundMaxZ = includeSiteArea ? Math.max(center.getZ() + RADIUS, site.area().max().getZ()) : center.getZ() + RADIUS;
+        int minX = Math.max(playerX - view, boundMinX >> 4);
+        int maxX = Math.min(playerX + view, boundMaxX >> 4);
+        int minZ = Math.max(playerZ - view, boundMinZ >> 4);
+        int maxZ = Math.min(playerZ + view, boundMaxZ >> 4);
         List<Stock> stocks = new ArrayList<>();
         for (int x = minX; x <= maxX; x++) {
             for (int z = minZ; z <= maxZ; z++) {
@@ -85,7 +105,7 @@ final class Warehouse {
                 }
                 for (BlockEntity block : chunk.getBlockEntities().values()) {
                     BlockPos pos = block.getBlockPos();
-                    if ((!site.area().contains(pos) && center.distSqr(pos) > RADIUS * RADIUS)
+                    if (!withinScanScope(pos, center, site.area(), includeSiteArea)
                             || site.worksite().protectedAt(pos) || !level.mayInteract(owner, pos)
                             || !level.getWorldBorder().isWithinBounds(pos)) {
                         continue;
@@ -99,6 +119,26 @@ final class Warehouse {
         }
         stocks.sort(Comparator.comparingDouble(stock -> center.distSqr(stock.pos())));
         return stocks;
+    }
+
+    static boolean withinScanScope(BlockPos pos, BlockPos center, BuildSite.Box siteArea, boolean includeSiteArea) {
+        if (pos == null || center == null) {
+            return false;
+        }
+        if (siteArea == null) {
+            return ArchitectService.withinScanScopeCoords(
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    center.getX(), center.getY(), center.getZ(),
+                    0, 0, 0, -1, -1, -1, false
+            );
+        }
+        return ArchitectService.withinScanScopeCoords(
+                pos.getX(), pos.getY(), pos.getZ(),
+                center.getX(), center.getY(), center.getZ(),
+                siteArea.min().getX(), siteArea.min().getY(), siteArea.min().getZ(),
+                siteArea.max().getX(), siteArea.max().getY(), siteArea.max().getZ(),
+                includeSiteArea
+        );
     }
 
     private static Stock open(BlockEntity block) {
@@ -141,7 +181,7 @@ final class Warehouse {
     }
 
     static boolean tool(Item item) {
-        return TOOLS.contains(item);
+        return tools().contains(item);
     }
 
     static Item substitute(WorkStep step) {
@@ -179,7 +219,7 @@ final class Warehouse {
         if (stack.isEmpty()) {
             return 0;
         }
-        if (TOOLS.contains(stack.getItem())) {
+        if (tools().contains(stack.getItem())) {
             return stack.getMaxDamage() - stack.getDamageValue();
         }
         return stack.isDamageableItem()
@@ -189,6 +229,56 @@ final class Warehouse {
 
     static String id(Item item) {
         return ForgeRegistries.ITEMS.getKey(item).toString();
+    }
+
+    static Map<Item, Integer> fetchNeeds(List<WorkStep> steps, int cursor) {
+        Map<Item, Integer> required = new LinkedHashMap<>();
+        if (cursor >= steps.size()) {
+            return required;
+        }
+        BuildPhase phase = steps.get(cursor).stepContract().phase();
+        int preloadRemaining = NEXT_PHASE_ITEMS;
+        boolean preloading = false;
+        int end = Math.min(steps.size(), cursor + FETCH_LOOKAHEAD_STEPS);
+        for (int index = cursor; index < end; index++) {
+            WorkStep step = steps.get(index);
+            if (step.stepContract().phase() != phase) {
+                if (preloading || required.size() >= 18) {
+                    break;
+                }
+                phase = step.stepContract().phase();
+                preloading = true;
+            }
+            Item item = item(step);
+            if (step.before() != step.after() && item != Items.AIR && !optionalTool(step)) {
+                int prior = required.getOrDefault(item, 0);
+                int amount = step.remove() ? 1 : step.target().units();
+                if (!tools().contains(item)) {
+                    amount = Math.min(amount, MAX_ITEM_PER_TRIP - prior);
+                }
+                if (preloading) {
+                    amount = Math.min(amount, preloadRemaining);
+                    preloadRemaining -= amount;
+                }
+                if (amount > 0) {
+                    required.put(item, prior + amount);
+                }
+                if (!step.remove() && step.target().potPlant() != Items.AIR) {
+                    Item plant = step.target().potPlant();
+                    int plants = required.getOrDefault(plant, 0);
+                    if (plants < 64 && (!preloading || preloadRemaining > 0)) {
+                        required.put(plant, plants + 1);
+                        if (preloading) {
+                            preloadRemaining--;
+                        }
+                    }
+                }
+            }
+            if (preloadRemaining == 0) {
+                break;
+            }
+        }
+        return required;
     }
 
     static Map<Item, Integer> needs(List<WorkStep> steps, int cursor) {
@@ -265,7 +355,7 @@ final class Warehouse {
             int owned = cargo.getOrDefault(item, 0);
             int supplied = stocked.getOrDefault(item, 0);
             JsonObject row = new JsonObject();
-            row.addProperty("unit", TOOLS.contains(item) ? "durability" : "items");
+            row.addProperty("unit", tools().contains(item) ? "durability" : "items");
             row.addProperty("required", need);
             row.addProperty("npc", owned);
             row.addProperty("warehouse", supplied);
@@ -305,13 +395,16 @@ final class Warehouse {
     }
 
     static JsonObject transfer(Stock stock, SimpleContainer cargo, List<WorkStep> steps, int cursor) {
-        return transfer(stock, cargo, needs(steps, cursor));
+        return transfer(stock, cargo, fetchNeeds(steps, cursor));
     }
 
     static JsonObject transfer(Stock stock, SimpleContainer cargo, Map<Item, Integer> wanted) {
+        evictToChestForSpace(stock, cargo, wanted);
         Map<Item, Integer> inventory = carried(cargo);
         Map<Item, Integer> moved = new LinkedHashMap<>();
         int remaining = TRIP_ITEMS;
+        Item primary = wanted.isEmpty() ? null : wanted.keySet().iterator().next();
+        int movedPrimary = 0;
         for (var entry : wanted.entrySet()) {
             Item item = entry.getKey();
             int needed = entry.getValue() - inventory.getOrDefault(item, 0);
@@ -320,8 +413,9 @@ final class Warehouse {
                 if (!present.is(item) || usable(present) <= 0) {
                     continue;
                 }
-                ItemStack test = stock.items().extractItem(slot, TOOLS.contains(item) ? 1 : Math.min(needed, remaining), true);
-                int count = Math.min(test.getCount(), room(cargo, test));
+                boolean urgentPrimary = item == primary && inventory.getOrDefault(item, 0) + movedPrimary <= 0;
+                ItemStack test = stock.items().extractItem(slot, tools().contains(item) ? 1 : Math.min(needed, remaining), true);
+                int count = Math.min(test.getCount(), room(cargo, test, urgentPrimary));
                 if (count == 0) {
                     continue;
                 }
@@ -337,7 +431,10 @@ final class Warehouse {
                 int added = extracted - extra.getCount();
                 if (added > 0) {
                     moved.merge(item, added, Integer::sum);
-                    needed -= TOOLS.contains(item) ? usable(taken) : added;
+                    if (item == primary) {
+                        movedPrimary += added;
+                    }
+                    needed -= tools().contains(item) ? usable(taken) : added;
                     remaining -= added;
                 }
             }
@@ -348,18 +445,118 @@ final class Warehouse {
         return result;
     }
 
+    private static void evictToChestForSpace(Stock stock, SimpleContainer cargo, Map<Item, Integer> wanted) {
+        if (wanted.isEmpty() || (wanted.size() == 1 && wanted.containsKey(Items.DIRT))) {
+            return;
+        }
+        // Pass 1: Return non-utility items that are not needed in the current phase window (forage drops, future-phase items)
+        for (int slot = 0; slot < cargo.getContainerSize(); slot++) {
+            ItemStack present = cargo.getItem(slot);
+            if (present.isEmpty() || present.is(Items.DIRT) || tools().contains(present.getItem())
+                    || wanted.containsKey(present.getItem())) {
+                continue;
+            }
+            ItemStack leftover = ItemHandlerHelper.insertItemStacked(stock.items(), present.copy(), false);
+            cargo.setItem(slot, leftover);
+        }
+        // Keep wanted stacks between chests unless the missing primary item needs a slot.
+        Item primary = wanted.keySet().iterator().next();
+        ItemStack primaryStack = primary.getDefaultInstance();
+        if (room(cargo, primaryStack, true) > 0 || !stock.has(primary)
+                || carried(cargo).getOrDefault(primary, 0) >= wanted.get(primary)) {
+            return;
+        }
+        // Pass 2: Evict duplicate stacks (> 1 stack) of non-primary wanted items.
+        Map<Item, Integer> seenCounts = new LinkedHashMap<>();
+        for (int slot = 0; slot < cargo.getContainerSize(); slot++) {
+            ItemStack present = cargo.getItem(slot);
+            if (present.isEmpty() || present.is(Items.DIRT) || tools().contains(present.getItem())
+                    || present.is(primary)) {
+                continue;
+            }
+            int prior = seenCounts.getOrDefault(present.getItem(), 0);
+            if (prior >= present.getMaxStackSize()) {
+                ItemStack leftover = ItemHandlerHelper.insertItemStacked(stock.items(), present.copy(), false);
+                cargo.setItem(slot, leftover);
+                if (leftover.isEmpty() && room(cargo, primaryStack, true) > 0) {
+                    return;
+                }
+            } else {
+                seenCounts.put(present.getItem(), prior + present.getCount());
+            }
+        }
+        if (room(cargo, primaryStack, true) > 0) {
+            return;
+        }
+        // Pass 3: Evict farthest-out lookahead wanted items in reverse order when every slot holds <= 1 stack.
+        List<Item> wantedOrder = new ArrayList<>(wanted.keySet());
+        for (int i = wantedOrder.size() - 1; i >= 0; i--) {
+            Item evictItem = wantedOrder.get(i);
+            if (evictItem == primary || evictItem == Items.DIRT || tools().contains(evictItem)) {
+                continue;
+            }
+            for (int slot = 0; slot < cargo.getContainerSize(); slot++) {
+                ItemStack present = cargo.getItem(slot);
+                if (present.isEmpty() || !present.is(evictItem)) {
+                    continue;
+                }
+                ItemStack leftover = ItemHandlerHelper.insertItemStacked(stock.items(), present.copy(), false);
+                cargo.setItem(slot, leftover);
+                if (leftover.isEmpty() && room(cargo, primaryStack, true) > 0) {
+                    return;
+                }
+            }
+        }
+    }
+
+    static int usableEmptySlots(int emptySlots, int utilitySlotsMask, boolean urgentPrimary) {
+        if (emptySlots <= 0) {
+            return 0;
+        }
+        int reserved = Math.max(0, RESERVED_UTILITY_SLOTS - Integer.bitCount(utilitySlotsMask & 0xF));
+        int normalUsable = Math.max(0, emptySlots - reserved);
+        return urgentPrimary ? Math.max(1, normalUsable) : normalUsable;
+    }
+
     static int room(SimpleContainer cargo, ItemStack stack) {
+        return room(cargo, stack, false);
+    }
+
+    static int room(SimpleContainer cargo, ItemStack stack, boolean urgentPrimary) {
         int capacity = 0;
+        int emptySlots = 0;
+        // An incoming utility item can use its own reservation. Urgency guarantees at least one physically empty slot.
+        int utilitySlots = utilitySlot(stack.getItem());
         int limit = Math.min(cargo.getMaxStackSize(), stack.getMaxStackSize());
         for (int slot = 0; slot < cargo.getContainerSize(); slot++) {
             ItemStack present = cargo.getItem(slot);
             if (present.isEmpty()) {
-                capacity += limit;
-            } else if (ItemStack.isSameItemSameTags(present, stack)) {
-                capacity += Math.max(0, limit - present.getCount());
+                emptySlots++;
+            } else {
+                utilitySlots |= utilitySlot(present.getItem());
+                if (ItemStack.isSameItemSameTags(present, stack)) {
+                    capacity += Math.max(0, limit - present.getCount());
+                }
             }
         }
-        return capacity;
+        int usableEmpty = usableEmptySlots(emptySlots, utilitySlots, urgentPrimary);
+        return capacity + usableEmpty * limit;
+    }
+
+    private static int utilitySlot(Item item) {
+        if (item == Items.DIRT) {
+            return 1;
+        }
+        if (item == Items.IRON_PICKAXE || item == Items.STONE_PICKAXE) {
+            return 2;
+        }
+        if (item == Items.IRON_AXE || item == Items.STONE_AXE) {
+            return 4;
+        }
+        if (item == Items.IRON_SHOVEL || item == Items.STONE_SHOVEL || item == Items.SHEARS) {
+            return 8;
+        }
+        return 0;
     }
 
     static boolean fabricate(SimpleContainer cargo, Map<Item, Integer> inputs, ItemStack result) {

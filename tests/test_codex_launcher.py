@@ -96,7 +96,7 @@ class CodexLauncherTest(unittest.TestCase):
         self.assertFalse((isolated / "AGENTS.md").exists())
         self.assertNotIn("mcp_servers.development.enabled=false", config.config_overrides)
         arguments = spawn.call_args.args[0]
-        self.assertEqual(arguments[arguments.index("--provider") + 1], "codex")
+        self.assertEqual(arguments[arguments.index("--provider") + 1], "auto")
         self.assertEqual(arguments[arguments.index("--codex-max-turns") + 1], "200")
         self.assertEqual(arguments[arguments.index("--codex-max-tokens") + 1], "5000000")
         self.assertEqual(arguments[arguments.index("--codex-effort") + 1], "medium")

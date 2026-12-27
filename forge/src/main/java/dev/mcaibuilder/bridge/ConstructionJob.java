@@ -63,6 +63,7 @@ final class ConstructionJob {
     boolean autonomous;
     long clearanceStarted;
     final Set<BlockPos> clearancePositions = new HashSet<>();
+    final Set<BlockPos> autoReopenedPositions = new HashSet<>();
     int clearanceReplans;
     SupplyCheckpoint supply;
 
@@ -102,6 +103,8 @@ final class ConstructionJob {
         JsonObject job = plan.versionInfo();
         job.remove("plan_id");
         job.addProperty("job_id", plan.id().toString());
+        job.addProperty("terrain", plan.terrain() != null);
+        job.addProperty("preparing", preparing());
         job.addProperty("state", state.wire());
         job.addProperty("total", steps.size());
         job.addProperty("target_count", plan.targets().size());

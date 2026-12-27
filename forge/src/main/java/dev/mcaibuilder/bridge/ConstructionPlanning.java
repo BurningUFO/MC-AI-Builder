@@ -159,12 +159,34 @@ final class ConstructionPlanning {
         JsonArray options = new JsonArray();
         groups.forEach((key, steps) -> {
             JsonObject option = new JsonObject();
+            WorkStep head = steps.get(0);
             option.addProperty("group", key);
             option.addProperty(brain ? "steps" : "placements", steps.size());
-            option.add("first_local", Wire.position(steps.get(0).target().local()));
+            option.addProperty("phase", head.stepContract().phase().name());
+            if (head.stepContract().clusterId() != null) {
+                option.addProperty("cluster_id", head.stepContract().clusterId());
+            }
+            option.add("first_local", Wire.position(head.target().local()));
             option.add("last_local", Wire.position(steps.get(steps.size() - 1).target().local()));
+            long x = 0, y = 0, z = 0;
+            double nearestSquared = Double.POSITIVE_INFINITY;
+            for (WorkStep step : steps) {
+                BlockPos local = step.target().local();
+                x += local.getX();
+                y += local.getY();
+                z += local.getZ();
+                if (workerPosition != null) {
+                    nearestSquared = Math.min(nearestSquared, step.pos().distSqr(workerPosition));
+                }
+            }
+            int count = steps.size();
+            BlockPos centroid = new BlockPos((int) (x / count), (int) (y / count), (int) (z / count));
+            option.add("centroid_local", Wire.position(centroid));
+            if (workerPosition != null) {
+                option.addProperty("distance_to_worker_blocks", Math.round(Math.sqrt(nearestSquared)));
+            }
             if (brain) {
-                option.addProperty("operation", steps.get(0).remove() ? "remove" : "place");
+                option.addProperty("operation", head.remove() ? "remove" : "place");
             }
             option.add("materials", Warehouse.jsonTotals(Warehouse.needs(steps, 0)));
             options.add(option);

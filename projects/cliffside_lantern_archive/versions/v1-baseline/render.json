@@ -1,0 +1,126 @@
+{
+  "inputs": {
+    "design.py": "b71a29c7f66f3a8df5806448659a99ddb3f777b502f7b7903da7a42c6f894267",
+    "views.json": "eadad5b052f0bba3d24768969ec41776fb8e6a1b1dac58c9d08e839c07defc5e",
+    "building.json": "e2659bf96e3e44fbd7ca617ea1a32e7e8248d1cbb006aa7dfae3a86753dc8339",
+    "design-groups.json": "096f0c2061e73da4b1afcef45211353b641ab0609abe9ac7c4b883dd445bf339",
+    "material-index.json": "e6eb6cbc5bc5e8a35603dfe4976eb5dc3fef2ae4d0ad4c6d756c46e5909977d8",
+    "materials.csv": "85d44c44ab85a9d21f057c6f79c1f8021285fd0bb643899720bcca6dacfbb8b2"
+  },
+  "preset": "review",
+  "presentation": "showcase",
+  "engine": "Cycles",
+  "device": "CPU",
+  "resolution": [
+    1080,
+    900
+  ],
+  "setup_seconds": 0.616,
+  "blend": null,
+  "images": {
+    "overview": {
+      "file": "overview.png",
+      "scene": "Building",
+      "camera": "overview",
+      "sha256": "0d4ca821d92fc3d93e905ed9b2453ceaf41bd0644960c661eceb3ae65cdb3682",
+      "seconds": 5.957
+    },
+    "north-approach": {
+      "file": "north-approach.png",
+      "scene": "Building",
+      "camera": "north-approach",
+      "sha256": "bef64ca1ff40044483d2d019a52841ccd923cc8eda0644e3625364e1e74a1262",
+      "seconds": 5.109
+    },
+    "lantern-belvedere": {
+      "file": "lantern-belvedere.png",
+      "scene": "Building",
+      "camera": "lantern-belvedere",
+      "sha256": "1429d1c66b811a72a3ab1a69ef5a42ccd210b5b2a584623d28ff3af5e59eaa70",
+      "seconds": 6.222
+    },
+    "eave-corbel-detail": {
+      "file": "eave-corbel-detail.png",
+      "scene": "Building",
+      "camera": "eave-corbel-detail",
+      "sha256": "be1419c24523ea264bb58a4324e8795c53287d58f9fe9c42cf6bbd255bae2398",
+      "seconds": 6.579
+    },
+    "reading-hall-eye": {
+      "file": "reading-hall-eye.png",
+      "scene": "Building",
+      "camera": "reading-hall-eye",
+      "sha256": "835d185047c8b5d002299ffc418f2050c0c415e17453cfb0358fa6ed7f4c41dc",
+      "seconds": 9.465
+    },
+    "upper-veranda-eye": {
+      "file": "upper-veranda-eye.png",
+      "scene": "Building",
+      "camera": "upper-veranda-eye",
+      "sha256": "8cba0fd3200875126d76e669c67d831f7827e1e81b2785a574c4d9e0b73c669c",
+      "seconds": 6.697
+    },
+    "stair-section": {
+      "file": "stair-section.png",
+      "scene": "Stair section",
+      "camera": "stair-section",
+      "sha256": "127ce11dead03c68c8322c55d6516a108530f2af3b36da36219d1e39684fda80",
+      "seconds": 5.819
+    },
+    "hall-plan": {
+      "file": "hall-plan.png",
+      "scene": "Ground hall plan",
+      "camera": "hall-plan",
+      "sha256": "02ceec612871da1b8bcd1be5f43aec34f5041587e8132afbaa4a55c65df8819d",
+      "seconds": 5.79
+    }
+  },
+  "cameras": {
+    "overview": {
+      "scene": "Building",
+      "name": "overview",
+      "frame": 1
+    },
+    "north-approach": {
+      "scene": "Building",
+      "name": "north-approach",
+      "frame": 21
+    },
+    "lantern-belvedere": {
+      "scene": "Building",
+      "name": "lantern-belvedere",
+      "frame": 41
+    },
+    "eave-corbel-detail": {
+      "scene": "Building",
+      "name": "eave-corbel-detail",
+      "frame": 61
+    },
+    "reading-hall-eye": {
+      "scene": "Building",
+      "name": "reading-hall-eye",
+      "frame": 81
+    },
+    "upper-veranda-eye": {
+      "scene": "Building",
+      "name": "upper-veranda-eye",
+      "frame": 101
+    },
+    "stair-section": {
+      "scene": "Stair section",
+      "name": "stair-section",
+      "frame": 1
+    },
+    "hall-plan": {
+      "scene": "Ground hall plan",
+      "name": "hall-plan",
+      "frame": 1
+    }
+  },
+  "scene_block_counts": {
+    "Building": 1493,
+    "Stair section": 626,
+    "Ground hall plan": 660
+  },
+  "full_scene": "Building"
+}

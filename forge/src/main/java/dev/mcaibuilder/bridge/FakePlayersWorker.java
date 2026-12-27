@@ -6,9 +6,11 @@ import com.mojang.authlib.GameProfile;
 import dev.duzo.players.entities.FakePlayerEntity;
 import dev.duzo.players.entities.possession.PossessionReconciler;
 import dev.mcaibuilder.bridge.sim.SimBlockState;
+import dev.mcaibuilder.bridge.sim.SimConstructionSafety;
 import dev.mcaibuilder.bridge.sim.SimPos;
 import dev.mcaibuilder.bridge.sim.SimSneakRule;
 import dev.mcaibuilder.bridge.sim.VoxelPathfinder;
+import dev.mcaibuilder.bridge.sim.VoxelReach;
 import dev.mcaibuilder.bridge.sim.VoxelWorldView;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -16,9 +18,11 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.pathfinder.BlockPathTypes;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -34,9 +38,15 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FenceBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -50,23 +60,28 @@ import net.minecraftforge.registries.ForgeRegistries;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 final class FakePlayersWorker implements ConstructionWorker {
     private static final double REACH = 4.5;
     private BuildPerformance performance = new BuildPerformance();
-    private static final int MOVE_LIMIT_TICKS = 300;
+    private static final int MOVE_LIMIT_TICKS = 900;
+    private static final int MINING_LIMIT_TICKS = 300;
     private static final int STANCE_RADIUS = 4;
-    private static final int NUDGE_AFTER_TICKS = 8;
-    private static final int DEFER_AFTER_TICKS = 24;
+    private static final int NUDGE_AFTER_TICKS = 6;
+    private static final int DEFER_AFTER_TICKS = 72;
     private static final int MAX_BLOCKED_SCAFFOLD_TARGETS = 128;
+    private static final int MAX_SCAFFOLD_FETCH_RETRIES = 3;
     private static final BlockState TEMPORARY_BLOCK = Blocks.DIRT.defaultBlockState();
     private BlockPos obstruction;
     private long obstructionSince;
@@ -93,8 +108,11 @@ final class FakePlayersWorker implements ConstructionWorker {
     private boolean surveyedTerrain;
     private Set<BlockPos> designCells = Set.of();
     private final Set<BlockPos> skippedStock = new HashSet<>();
+    private final Set<BlockPos> visitedInThisSweep = new HashSet<>();
     private BlockPos supplyCenter;
     private BlockPos stockTarget;
+    private JsonObject pendingMultiChestTransfer = null;
+    private int multiChestVisitsInTrip = 0;
     private BlockPos actionTarget;
     private ScaffoldRoute scaffoldRoute;
     private BlockPos scaffoldCleanupAccess;
@@ -102,6 +120,7 @@ final class FakePlayersWorker implements ConstructionWorker {
     private BlockPos jumpBlock;
     private long jumpStarted;
     private boolean recoveringScaffold;
+    private boolean cleaningScaffolds;
     private final Map<BlockPos, Set<BlockPos>> blockedScaffoldBases = new LinkedHashMap<>();
     private int scaffoldDirtCollected;
     private BlockPos dirtTarget;
@@ -128,18 +147,48 @@ final class FakePlayersWorker implements ConstructionWorker {
     private int doorsOpened;
     private int doorsRestored;
 
-    private record ScaffoldRoute(BlockPos base, int workY) {}
+    private record ScaffoldRoute(BlockPos base, int workY, BlockPos boardGoal) {
+        ScaffoldRoute(BlockPos base, int workY) {
+            this(base, workY, null);
+        }
+    }
     private record OpenDoor(BlockState lower, BlockState upper) {}
     private record Descent(BlockPos edge, BlockPos landing, long deadline) {}
     private Descent descent;
+    private long descentEdgeSince;
     private final Set<BlockPos> triedDescents = new HashSet<>();
     private BlockPos surveyDestination;
     private BlockPos surveyStart;
     private long surveyDeadline;
     private boolean surveyPathStarted;
     private List<BlockPos> voxelWaypoints = List.of();
+    private List<VoxelPathfinder.CorridorWaypoint> corridorWaypoints = List.of();
+    private long worldMutationEpoch = 1L;
+    private long cachedFieldEpoch;
+    private BlockPos cachedFieldOrigin;
+    private List<AABB> cachedFieldPlayerBoxes = List.of();
+    private VoxelPathfinder.LocalDistanceField cachedField;
     private int voxelWaypointIndex;
+    private int voxelProgressIndex = -1;
+    private long voxelProgressDeadline;
+    private double voxelBestDistance;
+    private Vec3 navCheckPos;
+    private long navCheckTick;
+    private long forceManualUntil;
+    private Path nativeSprintPath;
+    private double nativeSpeed;
+    private double voxelSpeed = 1.56;
+    private long lastNativeMotionTick = Long.MIN_VALUE;
+    private long lastVoxelMotionTick = Long.MIN_VALUE;
+    private List<BlockPos> upcomingTargets = List.of();
+    private Vec3 centeringGoal;
+    private long centeringDeadline;
     private BlockPos priorityScaffoldTarget;
+    private ScaffoldRoute pendingScaffoldRoute;
+    private boolean fetchingScaffoldDirt;
+    private int scaffoldFetchRequired;
+    private long scaffoldFetchDeadline;
+    private int scaffoldFetchRetries;
 
     FakePlayersWorker(ServerLevel level, BuildSite site, Set<Block> palette) {
         this.level = level;
@@ -151,6 +200,7 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     @Override
     public void prepare(List<BuildPlan.Target> targets, boolean removals) {
+        bumpWorldMutationEpoch();
         ceremonyLook = null;
         blockedScaffoldBases.clear();
         if (npc == null || !npc.isAlive()) {
@@ -378,10 +428,10 @@ final class FakePlayersWorker implements ConstructionWorker {
         npc.getNavigation().stop();
         npc.setJobPaused(true);
         npc.setNoAi(false);
+        npc.setMaxUpStep(0.6F);
         npc.setCanPickUpLoot(true);
-        // Construction owns movement. Keep floating and looking while paths and collisions remain native.
-        npc.removeAllGoals(goal -> !(goal instanceof net.minecraft.world.entity.ai.goal.FloatGoal
-                || goal instanceof net.minecraft.world.entity.ai.goal.LookAtPlayerGoal));
+        // Construction owns movement and look heading; idle greeting look-at runs explicitly in tickLife(true).
+        npc.removeAllGoals(goal -> !(goal instanceof net.minecraft.world.entity.ai.goal.FloatGoal));
         if (npc.getNavigation() instanceof GroundPathNavigation ground) {
             ground.setCanPassDoors(true);
             ground.setCanOpenDoors(true);
@@ -402,7 +452,7 @@ final class FakePlayersWorker implements ConstructionWorker {
         }
         if (!(level.getEntity(id) instanceof FakePlayerEntity worker)
                 || !worker.getTags().contains(ForgeBridge.MOD_ID) || !worker.isAlive()
-                || worker.isVacant() || !canTravelAt(worker.blockPosition())) {
+                || worker.isVacant() || !withinWorkerTether(worker.blockPosition())) {
             return false;
         }
         PossessionReconciler.reconcile(worker, level);
@@ -420,12 +470,12 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     @Override
     public boolean isActor(Entity entity) {
-        return entity != null && entity == actor;
+        return entity != null && (entity == actor || entity == npc);
     }
 
     private boolean available() {
         return npc != null && npc.isAlive() && !npc.isVacant() && !npc.isUnreconciled()
-                && !npc.isPassenger() && canTravelAt(npc.blockPosition());
+                && !npc.isPassenger() && withinWorkerTether(npc.blockPosition());
     }
 
     @Override
@@ -444,13 +494,87 @@ final class FakePlayersWorker implements ConstructionWorker {
         if (obstruction != null) {
             return "waiting_for_space";
         }
-        return recoveringScaffold ? "cleaning_scaffolds" : scaffoldRoute != null ? "scaffolding"
+        return recoveringScaffold ? "cleaning_scaffolds"
+                : (scaffoldRoute != null || fetchingScaffoldDirt) ? "scaffolding"
                 : mining != null ? "mining" : "working";
     }
 
     @Override
     public Vec3 position() {
         return available() ? npc.position() : null;
+    }
+
+    BlockPos stanceFeetPos() {
+        BlockPos raw = npc.blockPosition();
+        var rawShape = level.getBlockState(raw).getCollisionShape(level, raw);
+        BlockPos cand = (!rawShape.isEmpty() && rawShape.max(Direction.Axis.Y) <= 0.5625 && npc.getY() >= raw.getY() + 0.35)
+                ? raw.above()
+                : raw;
+        if (canStand(cand)) {
+            return cand;
+        }
+        if (canStand(cand.above()) && npc.getY() >= raw.getY() + 0.35) {
+            return cand.above();
+        }
+        double x = npc.getX();
+        double z = npc.getZ();
+        for (double ox : new double[]{-0.29, 0.29, 0.0}) {
+            for (double oz : new double[]{0.0, -0.29, 0.29}) {
+                for (int dy : new int[]{0, 1}) {
+                    BlockPos corner = new BlockPos(Mth.floor(x + ox), raw.getY() + dy, Mth.floor(z + oz));
+                    if (canStand(corner)) {
+                        return corner;
+                    }
+                }
+            }
+        }
+        return cand;
+    }
+
+    boolean hasDirectDeckStance(WorkStep step) {
+        return Double.isFinite(directDeckDistance(step, 18.0));
+    }
+
+    double directDeckDistance(WorkStep step, double maxCost) {
+        if (!available() || !npc.onGround() || step.remove()) {
+            return Double.POSITIVE_INFINITY;
+        }
+        int slot = supplySlot(step);
+        if (slot < 0) {
+            return Double.POSITIVE_INFINITY;
+        }
+        ItemStack stack = npc.getInventory().getItem(slot);
+        BlockPos here = stanceFeetPos();
+        int feetY = here.getY();
+        LiveVoxelView view = new LiveVoxelView();
+        VoxelPathfinder.LocalDistanceField field = localDistanceField(view, here);
+        double bestCost = Double.POSITIVE_INFINITY;
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                if (dx * dx + dz * dz > 13) {
+                    continue;
+                }
+                for (int dy = -1; dy <= 1; dy++) {
+                    BlockPos cand = new BlockPos(step.pos().getX() + dx, feetY + dy, step.pos().getZ() + dz);
+                    SimPos candidate = toSimPos(cand);
+                    if (!site.area().contains(cand)) {
+                        continue;
+                    }
+                    double cost = cand.equals(here) ? 0.0 : field.costTo(candidate);
+                    if (!Double.isFinite(cost) || cost > maxCost || cost >= bestCost || !view.canStand(candidate)) {
+                        continue;
+                    }
+                    Vec3 point = standPoint(view, cand);
+                    if (geometricAim(step, stack, point) != null && !wouldTrapAtStance(view, step, point, null)) {
+                        bestCost = cost;
+                        if (bestCost == 0.0) {
+                            return 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        return bestCost;
     }
 
     @Override
@@ -471,15 +595,19 @@ final class FakePlayersWorker implements ConstructionWorker {
         if (!available()) {
             return failure("npc_unavailable");
         }
-        if (!step.pos().equals(actionTarget)) {
-            haltAction();
-            actionTarget = step.pos();
-        }
         if (recoveringScaffold) {
             if (!cleanScaffolds()) {
                 return null;
             }
             recoveringScaffold = false;
+        }
+        if (fetchingScaffoldDirt) {
+            return tickScaffoldDirtFetch();
+        }
+        if (!step.pos().equals(actionTarget)) {
+            clearScaffoldFetchState();
+            haltAction();
+            actionTarget = step.pos();
         }
         if (jumpBlock != null) {
             return finishScaffoldJump();
@@ -494,8 +622,9 @@ final class FakePlayersWorker implements ConstructionWorker {
         npc.setDisplayItem(stack);
         boolean upper = "upper_stance".equals(approach);
         int platformY = step.pos().getY() - 1;
-        Aim aim = upper && current.y < platformY ? null : chooseAim(step, stack, current);
-        if (aim != null && (!new AABB(step.pos()).intersects(npc.getBoundingBox()) || step.remove())) {
+        boolean intersectsWorker = !step.remove() && new AABB(step.pos()).intersects(npc.getBoundingBox());
+        Aim aim = intersectsWorker || upper && current.y < platformY ? null : chooseAim(step, stack, current);
+        if (aim != null) {
             if (!step.remove() && !level.isUnobstructed(step.after(), step.pos(),
                     net.minecraft.world.phys.shapes.CollisionContext.of(actor))) {
                 return avoidObstruction(step, stack, current, aim);
@@ -517,9 +646,12 @@ final class FakePlayersWorker implements ConstructionWorker {
         stopMining();
         BlockPos feet = npc.blockPosition();
         String unreachable = step.remove() ? "no_reachable_break_stance" : "no_reachable_placement_stance";
+        Predicate<Vec3> canAim = stance -> (!upper || stance.y >= platformY)
+                && !(intersectsWorker && stance.equals(current)) && geometricAim(step, stack, stance) != null;
+        BiPredicate<VoxelWorldView, Vec3> safeStance = (view, stance) -> !wouldTrapAtStance(view, step, stance, null);
         if (scaffolds.containsKey(feet.below()) && npc.onGround()) {
-            ScaffoldRoute higher = scaffoldRouteAt(step, stack, feet,
-                    Math.min(step.pos().getY() + 1, site.area().max().getY() - 1), false);
+            int maxExtendY = Math.min(Math.max(step.pos().getY() + 3, feet.getY() + 2), site.area().max().getY() + 1);
+            ScaffoldRoute higher = scaffoldRouteAt(step, stack, feet, maxExtendY, false);
             if (higher != null) {
                 scaffoldRoute = higher;
                 deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
@@ -527,16 +659,19 @@ final class FakePlayersWorker implements ConstructionWorker {
             }
             // Step across when the finished structure offers a reachable platform at this height.
             if (navigate(step.pos(), current, stance -> stance.y >= feet.getY() - 1
-                    && chooseAim(step, stack, stance) != null, unreachable) == null) {
+                    && canAim.test(stance), safeStance, unreachable, 3) == null) {
                 return null;
+            }
+            blockedScaffoldBases.computeIfAbsent(step.pos(), ignored -> new HashSet<>()).add(feet.below());
+            if (blockedScaffoldBases.size() > MAX_BLOCKED_SCAFFOLD_TARGETS) {
+                blockedScaffoldBases.remove(blockedScaffoldBases.keySet().iterator().next());
             }
             recoveringScaffold = true;
             triedStances.clear();
             deadline = 0;
             return null;
         }
-        String trouble = navigate(step.pos(), current, stance -> (!upper || stance.y >= platformY)
-                && chooseAim(step, stack, stance) != null, unreachable);
+        String trouble = navigate(step.pos(), current, canAim, safeStance, unreachable, 3);
         if (trouble == null) {
             return null;
         }
@@ -544,6 +679,9 @@ final class FakePlayersWorker implements ConstructionWorker {
             return null;
         }
         if (startDescent(step.pos())) {
+            return null;
+        }
+        if (startStepUpEscape(site.spawn())) {
             return null;
         }
         if (!scaffolds.isEmpty()) {
@@ -565,20 +703,84 @@ final class FakePlayersWorker implements ConstructionWorker {
             triedStances.add(npc.blockPosition());
             navigate(step.pos(), current, feet -> chooseAim(step, stack, feet) != null, "no_alternate_stance");
         }
-        if (now - obstructionSince >= NUDGE_AFTER_TICKS && !nudged) {
-            lookAndSwing(aim);
-            for (Animal animal : level.getEntitiesOfClass(Animal.class, new AABB(step.pos()).inflate(0.15), Entity::isAlive)) {
-                for (Direction direction : Direction.Plane.HORIZONTAL) {
-                    BlockPos escape = animal.blockPosition().relative(direction);
-                    if (!escape.equals(step.pos()) && site.area().contains(escape) && BuildTerrain.canStand(level, escape)) {
-                        animal.push(0.22 * direction.getStepX(), 0.0, 0.22 * direction.getStepZ());
-                        break;
+        if (now - obstructionSince >= NUDGE_AFTER_TICKS) {
+            if (!nudged) {
+                lookAndSwing(aim);
+                nudged = true;
+            }
+            AABB dangerBox = new AABB(step.pos()).inflate(0.45);
+            for (Mob mob : level.getEntitiesOfClass(Mob.class, dangerBox, e -> e.isAlive() && e != npc)) {
+                nudgeObstructingMob(mob, step.pos());
+            }
+        }
+        if (now - obstructionSince >= DEFER_AFTER_TICKS) {
+            obstruction = null;
+            nudged = false;
+            return deferred("waiting_for_space");
+        }
+        return null;
+    }
+
+    private void nudgeObstructingMob(Mob mob, BlockPos blockedPos) {
+        BlockPos mobPos = mob.blockPosition();
+        BlockPos bestEscape = null;
+        double bestScore = Double.MAX_VALUE;
+        boolean wideMob = mob.getBbWidth() > 0.9F;
+        for (int radius = 2; radius <= 4 && bestEscape == null; radius++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != radius) {
+                        continue;
+                    }
+                    for (int dy : new int[]{0, 1, -1, 2}) {
+                        BlockPos cand = blockedPos.offset(dx, dy, dz);
+                        if (!site.area().contains(cand) || cand.equals(npc.blockPosition())
+                                || !BuildTerrain.canStand(level, cand)) {
+                            continue;
+                        }
+                        if (wideMob) {
+                            AABB candBox = mob.getDimensions(mob.getPose())
+                                    .makeBoundingBox(cand.getX() + 0.5, cand.getY(), cand.getZ() + 0.5);
+                            if (!level.noCollision(mob, candBox) || candBox.intersects(new AABB(blockedPos))) {
+                                continue;
+                            }
+                        }
+                        double d = cand.distSqr(mobPos) + Math.abs(cand.getY() - mobPos.getY()) * 1.5;
+                        if (d < bestScore) {
+                            bestScore = d;
+                            bestEscape = cand;
+                        }
                     }
                 }
             }
-            nudged = true;
         }
-        return now - obstructionSince >= DEFER_AFTER_TICKS ? deferred("waiting_for_space") : null;
+        double vx;
+        double vz;
+        boolean needHop = mob.horizontalCollision || mobPos.getY() <= blockedPos.getY();
+        if (bestEscape != null) {
+            mob.getNavigation().moveTo(bestEscape.getX() + 0.5, bestEscape.getY(), bestEscape.getZ() + 0.5, 1.35);
+            vx = (bestEscape.getX() + 0.5) - mob.getX();
+            vz = (bestEscape.getZ() + 0.5) - mob.getZ();
+            needHop = needHop || bestEscape.getY() > mob.getBlockY();
+        } else {
+            vx = mob.getX() - (blockedPos.getX() + 0.5);
+            vz = mob.getZ() - (blockedPos.getZ() + 0.5);
+            if (Math.abs(vx) < 0.05 && Math.abs(vz) < 0.05) {
+                vx = 1.0;
+            }
+        }
+        double norm = Math.hypot(vx, vz);
+        if (norm > 1.0E-4) {
+            double ux = vx / norm;
+            double uz = vz / norm;
+            if (needHop && mob.onGround()) {
+                mob.getJumpControl().jump();
+                mob.push(0.42 * ux, 0.44, 0.42 * uz);
+            } else {
+                mob.push(0.36 * ux, 0.0, 0.36 * uz);
+            }
+            mob.hasImpulse = true;
+        }
     }
 
     @Override
@@ -592,6 +794,7 @@ final class FakePlayersWorker implements ConstructionWorker {
     public void useSupplyArea(BlockPos center) {
         if (!java.util.Objects.equals(supplyCenter, center)) {
             skippedStock.clear();
+            bumpWorldMutationEpoch();
         }
         supplyCenter = center;
     }
@@ -612,7 +815,22 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private boolean canTravelAt(BlockPos pos) {
-        return site.area().contains(pos) || supplyCenter != null && supplyCenter.distSqr(pos) <= 16 * 16;
+        var box = site.area();
+        boolean inFootprintWithRoofHeadroom = pos.getX() >= box.min().getX() && pos.getX() <= box.max().getX()
+                && pos.getZ() >= box.min().getZ() && pos.getZ() <= box.max().getZ()
+                && pos.getY() >= box.min().getY() && pos.getY() <= box.max().getY() + 4;
+        return inFootprintWithRoofHeadroom || supplyCenter != null && supplyCenter.distSqr(pos) <= 16 * 16;
+    }
+
+    private boolean withinWorkerTether(BlockPos pos) {
+        if (canTravelAt(pos)) {
+            return true;
+        }
+        var box = site.area();
+        boolean nearFootprint = pos.getX() >= box.min().getX() - 3 && pos.getX() <= box.max().getX() + 3
+                && pos.getZ() >= box.min().getZ() - 3 && pos.getZ() <= box.max().getZ() + 3
+                && pos.getY() >= box.min().getY() - 2 && pos.getY() <= box.max().getY() + 6;
+        return nearFootprint || supplyCenter != null && supplyCenter.distSqr(pos) <= 19 * 19;
     }
 
     private boolean findScaffold(WorkStep step, ItemStack stack) {
@@ -621,13 +839,14 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     private boolean findScaffold(WorkStep step, ItemStack stack, boolean cleanup) {
         BlockPos target = step.pos();
-        int feetY = npc.blockPosition().getY();
-        if (!surveyedTerrain && !cleanup && target.getY() < feetY + 2) {
+        int feetY = stanceFeetPos().getY();
+        int refGroundY = Math.min(feetY, site.spawn().getY());
+        if (!surveyedTerrain && !cleanup && target.getY() < refGroundY + 2) {
             return false;
         }
-        int accessHeight = cleanup ? Math.max(target.getY(), feetY) + 3 : target.getY() + 1;
-        int highest = Math.min(accessHeight, site.area().max().getY() - 1);
-        int lowest = Math.max(Math.max(feetY - 6, site.area().min().getY()), target.getY() - 128);
+        int accessHeight = cleanup ? Math.max(target.getY(), feetY) + 3 : target.getY() + 3;
+        int highest = Math.min(accessHeight, site.area().max().getY() + 1);
+        int lowest = site.area().min().getY();
         List<ScaffoldRoute> routes = new ArrayList<>();
         Set<BlockPos> blocked = blockedScaffoldBases.getOrDefault(target, Set.of());
         BlockPos center = new BlockPos(target.getX(), 0, target.getZ());
@@ -637,7 +856,7 @@ final class FakePlayersWorker implements ConstructionWorker {
             }
             for (int y = highest - 1; y >= lowest; y--) {
                 BlockPos base = new BlockPos(horizontal.getX(), y, horizontal.getZ());
-                if (blocked.contains(base) || !site.area().contains(base) || !canStand(base)) {
+                if (blocked.contains(base) || !canTravelAt(base) || !canTravelAt(base.above()) || !canStand(base)) {
                     continue;
                 }
                 ScaffoldRoute route = scaffoldRouteAt(step, stack, base, highest, cleanup);
@@ -646,34 +865,66 @@ final class FakePlayersWorker implements ConstructionWorker {
                 }
             }
         }
+        if (!cleanup && !step.remove()) {
+            List<SimPos> validWorkStances = new ArrayList<>();
+            for (BlockPos st : stances(target, npc.position(), 3)) {
+                if (canStand(st) && chooseAim(step, stack, BuildTerrain.standPoint(level, st)) != null) {
+                    validWorkStances.add(toSimPos(st));
+                }
+            }
+            if (!validWorkStances.isEmpty()) {
+                List<SimConstructionSafety.EaveScaffoldRoute> eaveRoutes =
+                        SimConstructionSafety.findEavePlatformScaffoldRoutes(
+                                voxelView(),
+                                toSimPos(stanceFeetPos()),
+                                validWorkStances,
+                                toSimPos(target),
+                                site.area().min().getY(),
+                                site.area().max().getY(),
+                                sp -> scaffoldCell(toBlockPos(sp))
+                        );
+                for (SimConstructionSafety.EaveScaffoldRoute er : eaveRoutes) {
+                    BlockPos base = toBlockPos(er.base());
+                    if (!blocked.contains(base) && canTravelAt(base) && canTravelAt(base.above()) && canStand(base)) {
+                        routes.add(new ScaffoldRoute(base, er.workY(), toBlockPos(er.eaveFeet())));
+                    }
+                }
+            }
+        }
         int dirt = count(Items.DIRT);
-        int chestDirt = surveyedTerrain && site.survival() && supplyCenter != null && workshop != null
+        int chestDirt = site.survival() && supplyCenter != null && workshop != null
                 ? Warehouse.stocked(Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter)))
                         .getOrDefault(Items.DIRT, 0)
                 : 0;
         Set<BlockPos> suppliedBases = new HashSet<>();
         for (ScaffoldRoute route : routes) {
-            int shortage = route.workY() - route.base().getY() - dirt;
+            int reserve = route.boardGoal() != null && route.workY() > site.spawn().getY() + maxSafeDrop() ? 2 : 0;
+            int shortage = route.workY() - route.base().getY() + reserve - dirt;
             if (!site.survival() || shortage <= 0 || chestDirt >= shortage
                     || (!surveyedTerrain && scaffoldSoil(route.base(), BuildTerrain.standPoint(level, route.base()),
                             shortage).size() >= shortage)) {
                 suppliedBases.add(route.base());
             }
         }
-        Comparator<ScaffoldRoute> order = Comparator.comparing(route -> !suppliedBases.contains(route.base()));
-        if (surveyedTerrain) {
-            order = order.thenComparingInt(route -> route.workY() - route.base().getY());
-        }
-        routes.sort(order.thenComparingDouble(route -> route.base().distSqr(npc.blockPosition())));
+        List<BlockPos> airUpcoming = upcomingTargets.isEmpty() ? List.of() : collectAirUpcomingTargets();
+        Comparator<ScaffoldRoute> order = Comparator.<ScaffoldRoute, Boolean>comparing(route -> !suppliedBases.contains(route.base()))
+                .thenComparingInt(route -> route.workY() - route.base().getY())
+                .thenComparingDouble(route -> route.base().distSqr(npc.blockPosition())
+                        - (airUpcoming.isEmpty() ? 0.0
+                        : 3.5 * countQuickCoReachable(
+                                route.boardGoal() != null ? route.boardGoal()
+                                        : new BlockPos(route.base().getX(), route.workY(), route.base().getZ()),
+                                airUpcoming)));
+        routes.sort(order);
         for (ScaffoldRoute route : routes) {
-            if (route.base().equals(npc.blockPosition())) {
+            if (route.base().equals(stanceFeetPos())) {
                 stopNavigation();
                 scaffoldRoute = route;
                 sayOccasionally("屋顶这里够不着，我搭几个垫脚块，上去就好。");
                 deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
                 return true;
             }
-            if (moveAlongNativeOrVoxelPath(route.base(), 1.15)) {
+            if (moveAlongNativeOrVoxelPath(route.base(), 1.56)) {
                 destination = route.base();
                 scaffoldRoute = route;
                 sayOccasionally("屋顶这里够不着，我搭几个垫脚块，上去就好。");
@@ -681,19 +932,23 @@ final class FakePlayersWorker implements ConstructionWorker {
                 return true;
             }
         }
-        if (surveyedTerrain) {
-            for (ScaffoldRoute route : routes) {
-                BlockPos base = route.base();
-                if (base.getY() <= feetY - 2 && suppliedBases.contains(base)) {
-                    return startDescent(base);
-                }
+        for (ScaffoldRoute route : routes) {
+            BlockPos base = route.base();
+            if (base.getY() <= feetY - 2 && suppliedBases.contains(base) && startDescent(base)) {
+                return true;
+            }
+        }
+        for (ScaffoldRoute route : routes) {
+            if (suppliedBases.contains(route.base()) && startStepUpEscape(route.base())) {
+                return true;
             }
         }
         return false;
     }
 
     private ScaffoldRoute scaffoldRouteAt(WorkStep step, ItemStack stack, BlockPos base, int highest, boolean cleanup) {
-        if (blockedScaffoldBases.getOrDefault(step.pos(), Set.of()).contains(base)) {
+        if (blockedScaffoldBases.getOrDefault(step.pos(), Set.of()).contains(base)
+                || BuildTerrain.standPoint(level, base).y < base.getY() - 0.125) {
             return null;
         }
         for (int workY = base.getY() + 1; workY <= highest; workY++) {
@@ -701,7 +956,8 @@ final class FakePlayersWorker implements ConstructionWorker {
             if (!scaffoldCell(feet.below()) || !freeColumn(feet)) {
                 break;
             }
-            if (chooseAim(step, stack, Vec3.atBottomCenterOf(feet)) != null || cleanup && scaffoldExit(step, feet)) {
+            if (chooseAim(step, stack, Vec3.atBottomCenterOf(feet), base) != null
+                    || cleanup && scaffoldExit(step, feet)) {
                 return new ScaffoldRoute(base, workY);
             }
         }
@@ -713,7 +969,7 @@ final class FakePlayersWorker implements ConstructionWorker {
             BlockPos landing = feet;
             for (int distance = 1; distance <= STANCE_RADIUS; distance++) {
                 landing = descentLanding(landing.relative(side), maxSafeDrop());
-                if (landing == null || !site.area().contains(landing.above())) {
+                if (landing == null || !canTravelAt(landing) || !canTravelAt(landing.above())) {
                     break;
                 }
                 if (chooseAim(step, ItemStack.EMPTY, BuildTerrain.standPoint(level, landing)) != null) {
@@ -724,25 +980,61 @@ final class FakePlayersWorker implements ConstructionWorker {
         return false;
     }
 
+    private boolean replaceableScaffoldCellState(BlockState state) {
+        return state.isAir()
+                || (state.canBeReplaced()
+                && state.getFluidState().isEmpty()
+                && state.getCollisionShape(level, BlockPos.ZERO).isEmpty()
+                && !Clearance.managed(state)
+                && !Clearance.pairedPlant(state));
+    }
+
     private boolean freeColumn(BlockPos feet) {
-        return site.area().contains(feet.above()) && level.hasChunkAt(feet)
-                && level.getBlockState(feet).isAir() && level.getBlockState(feet.above()).isAir();
+        return canTravelAt(feet) && canTravelAt(feet.above()) && level.hasChunkAt(feet)
+                && level.isInWorldBounds(feet.above())
+                && replaceableScaffoldCellState(level.getBlockState(feet))
+                && replaceableScaffoldCellState(level.getBlockState(feet.above()));
     }
 
     private boolean scaffoldCell(BlockPos pos) {
-        return site.canWorkAt(level, pos) && level.getBlockState(pos).isAir()
+        return site.canWorkAt(level, pos) && replaceableScaffoldCellState(level.getBlockState(pos))
                 && (site.area().contains(pos.below()) || !level.getBlockState(pos.below()).is(Blocks.GRASS_BLOCK))
                 && new Clearance(level, site).mutationRisk(pos, TEMPORARY_BLOCK, true, Set.of()) == null;
     }
 
     private Result climbScaffold() {
+        npc.setSprinting(false);
         if (deadline > 0 && level.getGameTime() >= deadline) {
             return abandonScaffold("scaffold_route_blocked");
         }
-        BlockPos feet = npc.blockPosition();
+        BlockPos feet = stanceFeetPos();
         BlockPos base = scaffoldRoute.base();
+        BlockPos boardGoal = scaffoldRoute.boardGoal();
+        if (boardGoal != null && feet.equals(boardGoal)) {
+            haltAction();
+            return null;
+        }
+        if (boardGoal != null && feet.getX() == base.getX() && feet.getZ() == base.getZ()
+                && feet.getY() >= scaffoldRoute.workY()) {
+            if (!canStand(boardGoal)) {
+                return abandonScaffold("scaffold_aim_changed");
+            }
+            if (advanceSegmentedNavigation(1.0) || !npc.getNavigation().isDone()) {
+                return null;
+            }
+            if (moveAlongNativeOrVoxelPath(boardGoal, 0.90)) {
+                destination = boardGoal;
+                return null;
+            }
+            Vec3 boardPt = BuildTerrain.standPoint(level, boardGoal);
+            npc.getMoveControl().setWantedPosition(boardPt.x, boardPt.y, boardPt.z, 0.90);
+            if (npc.onGround() && boardPt.y > npc.getY() + 0.4) {
+                npc.getJumpControl().jump();
+            }
+            return null;
+        }
         if (feet.getX() != base.getX() || feet.getZ() != base.getZ() || feet.getY() < base.getY()) {
-            if (advanceSegmentedNavigation(1.15)) {
+            if (advanceSegmentedNavigation(1.56)) {
                 return null;
             }
             Vec3 approach = BuildTerrain.standPoint(level, base);
@@ -762,18 +1054,21 @@ final class FakePlayersWorker implements ConstructionWorker {
             return abandonScaffold("scaffold_route_blocked");
         }
         int rise = scaffoldRoute.workY() - feet.getY();
+        int reserve = scaffoldRoute.boardGoal() != null && scaffoldRoute.workY() > site.spawn().getY() + maxSafeDrop() ? 2 : 0;
         if (count(Items.DIRT) < rise) {
             if (!site.survival()) {
-                npc.getInventory().addItem(new ItemStack(Items.DIRT, Math.min(64, Math.max(32, rise))));
+                npc.getInventory().addItem(new ItemStack(Items.DIRT, Math.min(64, Math.max(32, rise + reserve))));
                 if (supplySlot(Items.DIRT) < 0) {
                     return failure("scaffold_material");
                 }
+            } else if (supplyCenter != null && workshop != null
+                    && Warehouse.stocked(Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter)))
+                            .getOrDefault(Items.DIRT, 0) > 0) {
+                return beginScaffoldDirtFetch(rise + reserve);
             } else if (!surveyedTerrain && gatherScaffoldDirt(feet)) {
                 return null;
-            } else if (fetchScaffoldDirtFromSupply(Math.max(rise, 32))) {
-                return null;
             } else {
-                return failure("scaffold_material");
+                return beginScaffoldDirtFetch(rise + reserve);
             }
         }
         Vec3 center = Vec3.atBottomCenterOf(feet);
@@ -813,10 +1108,12 @@ final class FakePlayersWorker implements ConstructionWorker {
             Aim hit = chestAim(dirt, npc.position());
             var target = new BuildPlan.Target(dirt, dirt, actual, Items.DIRT);
             ScaffoldRoute route = scaffoldRoute;
+            BlockPos cleanupTarget = scaffoldCleanupAccess;
             long scaffoldDeadline = deadline;
             int before = count(Items.DIRT);
-            Result result = mine(new WorkStep(target, actual, true, true), -1, hit);
+            Result result = mine(new WorkStep(target, actual, true, true), optionalToolSlot(actual), hit);
             scaffoldRoute = route;
+            scaffoldCleanupAccess = cleanupTarget;
             deadline = scaffoldDeadline;
             if (result == null) {
                 return true;
@@ -848,9 +1145,11 @@ final class FakePlayersWorker implements ConstructionWorker {
             return null;
         }
         ScaffoldRoute route = scaffoldRoute;
+        BlockPos cleanupTarget = scaffoldCleanupAccess;
         long scaffoldDeadline = deadline;
         useItem(target, slot, aim);
         scaffoldRoute = route;
+        scaffoldCleanupAccess = cleanupTarget;
         deadline = scaffoldDeadline;
         if (!level.getBlockState(pos).is(Blocks.DIRT)) {
             return abandonScaffold("scaffold_jump_blocked");
@@ -876,15 +1175,12 @@ final class FakePlayersWorker implements ConstructionWorker {
         priorityScaffoldTarget = targetPos;
         try {
             if (!stillScaffold(targetPos)) {
-                priorityScaffoldTarget = null;
                 return true;
             }
             cleanScaffolds(false);
             return !stillScaffold(targetPos);
         } finally {
-            if (!stillScaffold(targetPos)) {
-                priorityScaffoldTarget = null;
-            }
+            priorityScaffoldTarget = null;
         }
     }
 
@@ -895,28 +1191,147 @@ final class FakePlayersWorker implements ConstructionWorker {
                 && pos.getY() >= priorityScaffoldTarget.getY();
     }
 
+    boolean reclaimScaffoldBeforeCap(BlockPos topScaffold) {
+        if (!stillScaffold(topScaffold)) {
+            return true;
+        }
+        if (available() && npc.onGround()) {
+            BlockPos feet = stanceFeetPos();
+            if (feet.equals(topScaffold.above())) {
+                VoxelWorldView view = SimConstructionSafety.withHypotheticalPlacement(
+                        voxelView(), toSimPos(topScaffold), SimBlockState.AIR);
+                SimPos spawnSim = toSimPos(site.spawn());
+                int maxY = site.area().max().getY();
+                Predicate<SimPos> isOtherSc = sp -> !(sp.x() == topScaffold.getX() && sp.z() == topScaffold.getZ())
+                        && stillScaffold(toBlockPos(sp));
+                for (Direction side : Direction.Plane.HORIZONTAL) {
+                    BlockPos rim = feet.relative(side);
+                    if (!canTravelAt(rim) || !canTravelAt(rim.above()) || stillScaffold(rim.below()) || !canStand(rim)) {
+                        continue;
+                    }
+                    if (!SimConstructionSafety.canEscapeChamber(view, spawnSim, maxY, isOtherSc, toSimPos(rim), maxSafeDrop())) {
+                        continue;
+                    }
+                    if (moveAlongNativeOrVoxelPath(rim, 0.95)) {
+                        destination = rim;
+                        return false;
+                    }
+                }
+            }
+            priorityScaffoldTarget = topScaffold;
+            try {
+                cleanScaffolds(false);
+                return !stillScaffold(topScaffold);
+            } catch (Wire.Problem problem) {
+                if (!stillScaffold(topScaffold)) {
+                    return true;
+                }
+                if (destination != null && (!npc.getNavigation().isDone() || !voxelWaypoints.isEmpty())) {
+                    return false;
+                }
+                BlockPos currentFeet = stanceFeetPos();
+                boolean seversCurrentEscape = currentFeet.getY() > site.spawn().getY() + maxSafeDrop()
+                        && wouldSeverRoofEscape(currentFeet, topScaffold);
+                if (!seversCurrentEscape && hasBottomUpGroundApproach(topScaffold)) {
+                    return true;
+                }
+                throw problem;
+            } finally {
+                priorityScaffoldTarget = null;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasBottomUpGroundApproach(BlockPos topScaffold) {
+        BlockPos lowest = topScaffold;
+        for (BlockPos cand : scaffolds.keySet()) {
+            if (cand.getX() == topScaffold.getX() && cand.getZ() == topScaffold.getZ()
+                    && cand.getY() < lowest.getY() && stillScaffold(cand)) {
+                lowest = cand;
+            }
+        }
+        VoxelWorldView view = voxelView();
+        SimPos spawnSim = toSimPos(site.spawn());
+        int maxY = site.area().max().getY();
+        Predicate<SimPos> isOtherSc = sp -> !(sp.x() == topScaffold.getX() && sp.z() == topScaffold.getZ())
+                && stillScaffold(toBlockPos(sp));
+        for (Direction side : Direction.Plane.HORIZONTAL) {
+            BlockPos adj = lowest.relative(side);
+            for (BlockPos approach : new BlockPos[]{adj, adj.below()}) {
+                if (!canTravelAt(approach) || !canTravelAt(approach.above())
+                        || stillScaffold(approach) || stillScaffold(approach.above())
+                        || !canStand(approach)) {
+                    continue;
+                }
+                if (chestAim(lowest, BuildTerrain.standPoint(level, approach)) == null) {
+                    continue;
+                }
+                if (SimConstructionSafety.canEscapeChamber(view, spawnSim, maxY, isOtherSc, toSimPos(approach), maxSafeDrop())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     @Override
     public ScaffoldCleanup scaffoldCleanup() {
         BlockPos underfoot = npc == null ? null : npc.blockPosition().below();
+        Vec3 currentPos = npc == null ? null : npc.position();
+        boolean climbingCleanup = scaffoldCleanupAccess != null && (scaffoldRoute != null || fetchingScaffoldDirt);
         List<BlockPos> tips = scaffolds.keySet().stream().filter(this::stillScaffold)
                 .filter(pos -> !stillScaffold(pos.above()))
-                .sorted(Comparator.comparing((BlockPos pos) -> !priorityScaffoldColumn(pos))
-                        .thenComparing((BlockPos pos) -> !pos.equals(scaffoldCleanupAccess))
+                .sorted(Comparator.comparing((BlockPos pos) -> !(climbingCleanup && pos.equals(scaffoldCleanupAccess)))
+                        .thenComparing(pos -> currentPos == null || chestAim(pos, currentPos) == null)
+                        .thenComparing(pos -> !priorityScaffoldColumn(pos))
+                        .thenComparing(pos -> !pos.equals(scaffoldCleanupAccess))
                         .thenComparing(this::cleanupAccessColumn)
                         .thenComparing(pos -> !pos.equals(underfoot))
-                        .thenComparingInt(pos -> -pos.getY())).toList();
+                        .thenComparing(pos -> level.hasChunkAt(pos.above()) && !level.getBlockState(pos.above()).isAir())
+                        .thenComparingInt(pos -> -pos.getY())
+                        .thenComparingDouble(pos -> currentPos == null ? 0.0 : pos.distSqr(npc.blockPosition()))).toList();
         Clearance guard = new Clearance(level, site);
         ScaffoldCleanup firstBlocked = null;
-        for (BlockPos pos : tips) {
-            var blocked = guard.scaffoldRemovalRisk(pos, scaffolds.get(pos));
+        for (BlockPos tip : tips) {
+            BlockPos targetPos = selectCleanupTargetInColumn(tip, underfoot);
+            var blocked = guard.scaffoldRemovalRisk(targetPos, scaffolds.get(targetPos));
             if (blocked == null) {
-                return new ScaffoldCleanup(pos, null);
+                return new ScaffoldCleanup(targetPos, null);
             }
             if (firstBlocked == null) {
-                firstBlocked = new ScaffoldCleanup(pos, blocked);
+                firstBlocked = new ScaffoldCleanup(targetPos, blocked);
             }
         }
         return firstBlocked;
+    }
+
+    private BlockPos selectCleanupTargetInColumn(BlockPos tip, BlockPos underfoot) {
+        if (npc == null || tip.equals(underfoot) || tip.equals(scaffoldCleanupAccess)) {
+            return tip;
+        }
+        if (level.hasChunkAt(tip.above()) && level.getBlockState(tip.above()).isAir()) {
+            return tip;
+        }
+        Vec3 cur = npc.position();
+        if (chestAim(tip, cur) != null) {
+            return tip;
+        }
+        for (BlockPos st : stances(tip, cur, 2)) {
+            if (canStand(st) && chestAim(tip, BuildTerrain.standPoint(level, st)) != null) {
+                return tip;
+            }
+        }
+        // Overhung/capped scaffold column: select the lowest remaining scaffold in this (x, z) column
+        // so the worker mines bottom-up from the ground and tunnels up legally without touching the roof cap!
+        BlockPos lowest = tip;
+        for (BlockPos cand : scaffolds.keySet()) {
+            if (cand.getX() == tip.getX() && cand.getZ() == tip.getZ()
+                    && cand.getY() < lowest.getY() && stillScaffold(cand) && !cand.equals(underfoot)) {
+                lowest = cand;
+            }
+        }
+        return lowest;
     }
 
     private boolean stillScaffold(BlockPos pos) {
@@ -926,16 +1341,27 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     @Override
     public boolean cleanScaffolds(boolean descendFirst) {
+        if (npc != null) {
+            npc.setSprinting(false);
+        }
+        cleaningScaffolds = !scaffolds.isEmpty();
         if (tickDescent()) {
             return false;
         }
-        scaffolds.entrySet().removeIf(entry -> level.hasChunkAt(entry.getKey())
-                && level.getBlockState(entry.getKey()) != entry.getValue());
+        if (scaffolds.entrySet().removeIf(entry -> level.hasChunkAt(entry.getKey())
+                && level.getBlockState(entry.getKey()) != entry.getValue())) {
+            bumpWorldMutationEpoch();
+        }
         if (scaffolds.isEmpty()) {
+            cleaningScaffolds = false;
             return true;
         }
         if (scaffoldCleanupAccess != null && jumpBlock != null) {
             continueScaffoldCleanup(finishScaffoldJump());
+            return false;
+        }
+        if (!recoveringScaffold && fetchingScaffoldDirt) {
+            continueScaffoldCleanup(tickScaffoldDirtFetch());
             return false;
         }
         if (!npc.onGround()) {
@@ -954,6 +1380,53 @@ final class FakePlayersWorker implements ConstructionWorker {
             throw Wire.conflict("scaffold_cleanup_blocked", "临时方块无法安全移除，请处理现场标出的实际阻碍。");
         }
         Vec3 current = trackPosition();
+        BlockPos cleanupFeet = stanceFeetPos();
+        boolean seversEscape = !cleanupFeet.equals(pos.above())
+                && cleanupFeet.getY() > site.spawn().getY() + maxSafeDrop()
+                && wouldSeverRoofEscape(cleanupFeet, pos);
+        boolean mustBoardLadder = descendFirst || seversEscape;
+        if (mustBoardLadder && !cleanupFeet.equals(pos.above()) && cleanupFeet.getY() >= pos.getY()
+                && !stillScaffold(pos.above()) && stillScaffold(pos.below())
+                && !triedStances.contains(pos.above())
+                && canTravelAt(pos.above()) && canTravelAt(pos.above(2)) && canStand(pos.above())) {
+            if (destination != null && destination.equals(pos.above())) {
+                if (!npc.getNavigation().isDone() || advanceSegmentedNavigation(0.95)) {
+                    return false;
+                }
+                triedStances.add(pos.above());
+                destination = null;
+                Vec3 goalPt = BuildTerrain.standPoint(level, pos.above());
+                if (npc.position().distanceToSqr(goalPt) <= 0.85) {
+                    centeringGoal = goalPt;
+                    centeringDeadline = level.getGameTime() + 15;
+                    npc.getMoveControl().setWantedPosition(goalPt.x, goalPt.y, goalPt.z, 0.95);
+                    return false;
+                }
+            } else if (startManualVoxelPath(pos.above(), 0.95) || moveAlongNativeOrVoxelPath(pos.above(), 0.95)) {
+                destination = pos.above();
+                return false;
+            } else {
+                triedStances.add(pos.above());
+            }
+        }
+        if (mustBoardLadder && !descendFirst && !cleanupFeet.equals(pos.above())
+                && startDescent(site.spawn(), false)) {
+            return false;
+        }
+        if (seversEscape) {
+            BiPredicate<VoxelWorldView, Vec3> safeCleanupStance = (view, stance) -> {
+                if (stance.equals(current)) {
+                    return false;
+                }
+                BlockPos stanceFeet = stanceFeetAt(stance);
+                return !wouldSeverRoofEscape(view, stanceFeet, pos);
+            };
+            if (navigate(pos, current, feet -> chestAim(pos, feet) != null, safeCleanupStance,
+                    "scaffold_cleanup_unreachable", 3) == null) {
+                return false;
+            }
+            throw Wire.conflict("scaffold_cleanup_unreachable", "拆除该临时脚手架会切断当前高处退路，需先建立安全下撤通道。");
+        }
         Aim aim = chestAim(pos, current);
         if (aim == null) {
             if (pos.equals(scaffoldCleanupAccess) && scaffoldRoute != null) {
@@ -963,21 +1436,32 @@ final class FakePlayersWorker implements ConstructionWorker {
                     continueScaffoldCleanup(climbScaffold());
                     return false;
                 }
+                blockedScaffoldBases.computeIfAbsent(pos, ignored -> new HashSet<>()).add(base);
                 haltAction();
             }
             if (descendFirst && startDescent(pos, true)) {
                 return false;
             }
-            if (navigate(pos, current, feet -> chestAim(pos, feet) != null, "scaffold_cleanup_unreachable", 3) != null
+            BiPredicate<VoxelWorldView, Vec3> safeNavStance = (view, stance) -> {
+                BlockPos stanceFeet = stanceFeetAt(stance);
+                return stanceFeet.equals(pos.above())
+                        || stanceFeet.getY() <= site.spawn().getY() + maxSafeDrop()
+                        || !wouldSeverRoofEscape(view, stanceFeet, pos);
+            };
+            if (navigate(pos, current, feet -> chestAim(pos, feet) != null, safeNavStance,
+                    "scaffold_cleanup_unreachable", 3) != null
                     && !startDescent(pos)) {
-                if (descendFirst && scaffoldCleanupAccess == null) {
+                if (scaffoldCleanupAccess == null
+                        && (descendFirst || !site.survival() || count(Items.DIRT) > 0
+                        || (supplyCenter != null && workshop != null))) {
                     var target = new BuildPlan.Target(pos, pos, state, Items.DIRT);
                     var removal = new WorkStep(target, state, true);
                     actionTarget = pos;
                     if (findScaffold(removal, ItemStack.EMPTY, true)) {
-                        if (scaffoldRoute != null) {
+                        if (scaffoldRoute != null || fetchingScaffoldDirt) {
                             scaffoldCleanupAccess = pos;
-                            cleanupAccessBase = scaffoldRoute.base();
+                            cleanupAccessBase = scaffoldRoute != null ? scaffoldRoute.base()
+                                    : (pendingScaffoldRoute != null ? pendingScaffoldRoute.base() : null);
                         }
                         return false;
                     }
@@ -988,7 +1472,7 @@ final class FakePlayersWorker implements ConstructionWorker {
         }
         stopNavigation();
         var target = new BuildPlan.Target(pos, pos, state, Items.DIRT);
-        Result result = mine(new WorkStep(target, state, true), -1, aim);
+        Result result = mine(new WorkStep(target, state, true), optionalToolSlot(state), aim);
         if (result != null && level.getBlockState(pos).isAir()) {
             scaffolds.remove(pos);
             scaffoldCleanupAccess = null;
@@ -999,11 +1483,12 @@ final class FakePlayersWorker implements ConstructionWorker {
         } else if (result != null) {
             throw Wire.conflict("scaffold_cleanup_denied", "这里的临时方块暂时无法拆除。");
         }
-        return scaffolds.isEmpty();
+        cleaningScaffolds = !scaffolds.isEmpty();
+        return !cleaningScaffolds;
     }
 
     private void continueScaffoldCleanup(Result result) {
-        if (result != null) {
+        if (result != null && !"deferred".equals(result.status())) {
             throw Wire.conflict("scaffold_cleanup_unreachable", "临时拆除通道未能到达安全站位。");
         }
     }
@@ -1018,7 +1503,7 @@ final class FakePlayersWorker implements ConstructionWorker {
         }
         for (Direction side : Direction.Plane.HORIZONTAL) {
             BlockPos landing = feet.relative(side);
-            if (!site.area().contains(landing.above()) || stillScaffold(landing.below()) || !canStand(landing)) {
+            if (!canTravelAt(landing) || !canTravelAt(landing.above()) || stillScaffold(landing.below()) || !canStand(landing)) {
                 continue;
             }
             Path path = npc.getNavigation().createPath(landing, 0);
@@ -1035,38 +1520,165 @@ final class FakePlayersWorker implements ConstructionWorker {
                 && cleanupAccessBase.getZ() == pos.getZ() && pos.getY() >= cleanupAccessBase.getY();
     }
 
-    private boolean fetchScaffoldDirtFromSupply(int amount) {
+    private void clearScaffoldFetchState() {
+        pendingScaffoldRoute = null;
+        fetchingScaffoldDirt = false;
+        scaffoldFetchRequired = 0;
+        scaffoldFetchDeadline = 0;
+        scaffoldFetchRetries = 0;
+    }
+
+    private Result beginScaffoldDirtFetch(int requiredDirt) {
         if (supplyCenter == null || workshop == null || workshop.owner == null) {
-            return false;
+            return failure("scaffold_material");
         }
         List<Warehouse.Stock> stocks = Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter));
+        int stockedDirt = Warehouse.stocked(stocks).getOrDefault(Items.DIRT, 0);
+        if (count(Items.DIRT) + stockedDirt < requiredDirt) {
+            return failure("scaffold_material");
+        }
+        pendingScaffoldRoute = scaffoldRoute;
+        fetchingScaffoldDirt = true;
+        scaffoldFetchRequired = requiredDirt;
+        scaffoldFetchRetries = 0;
+        scaffoldFetchDeadline = level.getGameTime() + MOVE_LIMIT_TICKS * 2L;
+        scaffoldRoute = null;
+        deadline = 0;
+        return tickScaffoldDirtFetch();
+    }
+
+    static int desiredScaffoldDirtTotal(int requiredDirt, int carriedDirt) {
+        return SimConstructionSafety.desiredScaffoldDirtTotal(requiredDirt, carriedDirt);
+    }
+
+    private Result tickScaffoldDirtFetch() {
+        if (pendingScaffoldRoute == null) {
+            clearScaffoldFetchState();
+            return null;
+        }
+        if (recoveringScaffold) {
+            if (!cleanScaffolds()) {
+                return null;
+            }
+            recoveringScaffold = false;
+        }
+        if (count(Items.DIRT) >= scaffoldFetchRequired) {
+            ScaffoldRoute restored = pendingScaffoldRoute;
+            BlockPos base = restored.base();
+            if (npc.blockPosition().equals(base)) {
+                BlockPos cleanupTarget = scaffoldCleanupAccess;
+                clearScaffoldFetchState();
+                haltAction();
+                scaffoldRoute = restored;
+                scaffoldCleanupAccess = cleanupTarget;
+                deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
+                return climbScaffold();
+            }
+            if (moveAlongNativeOrVoxelPath(base, 1.56)) {
+                clearScaffoldFetchState();
+                scaffoldRoute = restored;
+                destination = base;
+                deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
+                return null;
+            }
+            if (scaffoldFetchRetries < MAX_SCAFFOLD_FETCH_RETRIES && startDescent(base)) {
+                scaffoldFetchRetries++;
+                return null;
+            }
+            scaffoldRoute = restored;
+            clearScaffoldFetchState();
+            return abandonScaffold("scaffold_route_blocked");
+        }
+        if (scaffoldFetchDeadline > 0 && level.getGameTime() >= scaffoldFetchDeadline) {
+            clearScaffoldFetchState();
+            return failure("warehouse_unreachable");
+        }
+        if (supplyCenter == null || workshop == null || workshop.owner == null) {
+            clearScaffoldFetchState();
+            return failure("scaffold_material");
+        }
+        List<Warehouse.Stock> stocks = Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter));
+        int stockedDirt = Warehouse.stocked(stocks).getOrDefault(Items.DIRT, 0);
+        if (count(Items.DIRT) + stockedDirt < scaffoldFetchRequired) {
+            clearScaffoldFetchState();
+            return failure("scaffold_material");
+        }
         List<Warehouse.Stock> dirtStocks = rankedStock(stocks, Set.of(Items.DIRT));
         if (dirtStocks.isEmpty()) {
-            return false;
+            clearScaffoldFetchState();
+            return failure("scaffold_material");
         }
-        ScaffoldRoute savedRoute = scaffoldRoute;
-        long savedDeadline = deadline;
         try {
-            JsonObject transfer = fetchStock(dirtStocks, Map.of(Items.DIRT, Math.max(amount, 32)));
+            int wanted = desiredScaffoldDirtTotal(scaffoldFetchRequired, count(Items.DIRT));
+            BlockPos cleanupTarget = scaffoldCleanupAccess;
+            JsonObject transfer = fetchStock(dirtStocks, Map.of(Items.DIRT, wanted));
+            scaffoldCleanupAccess = cleanupTarget;
             if (transfer != null) {
                 JsonObject moved = transfer.getAsJsonObject("items");
                 if (moved != null && moved.has("minecraft:dirt")) {
                     scaffoldDirtCollected += moved.get("minecraft:dirt").getAsInt();
                 }
+                if (count(Items.DIRT) >= scaffoldFetchRequired) {
+                    return tickScaffoldDirtFetch();
+                }
             }
+            return null;
+        } catch (Wire.Problem problem) {
+            if ("warehouse_unreachable".equals(problem.code) && ++scaffoldFetchRetries < MAX_SCAFFOLD_FETCH_RETRIES) {
+                deadline = 0;
+                triedStances.clear();
+                return null;
+            }
+            clearScaffoldFetchState();
+            return failure("warehouse_unreachable".equals(problem.code) ? "warehouse_unreachable" : "scaffold_material");
+        }
+    }
+
+    private boolean fetchScaffoldDirtStep(int amount) {
+        if (count(Items.DIRT) >= amount) {
             return true;
-        } catch (Wire.Problem ignored) {
-            return false;
-        } finally {
-            if (savedRoute != null && scaffoldRoute == null) {
-                scaffoldRoute = savedRoute;
-                deadline = savedDeadline;
+        }
+        if (supplyCenter == null || workshop == null || workshop.owner == null) {
+            return true;
+        }
+        List<Warehouse.Stock> stocks = Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter));
+        int stockedDirt = Warehouse.stocked(stocks).getOrDefault(Items.DIRT, 0);
+        if (stockedDirt <= 0) {
+            return true;
+        }
+        List<Warehouse.Stock> dirtStocks = rankedStock(stocks, Set.of(Items.DIRT));
+        if (dirtStocks.isEmpty()) {
+            return true;
+        }
+        try {
+            int wanted = desiredScaffoldDirtTotal(amount, count(Items.DIRT));
+            JsonObject transfer = fetchStock(dirtStocks, Map.of(Items.DIRT, wanted));
+            if (transfer == null) {
+                return false;
             }
+            JsonObject moved = transfer.getAsJsonObject("items");
+            if (moved != null && moved.has("minecraft:dirt")) {
+                scaffoldDirtCollected += moved.get("minecraft:dirt").getAsInt();
+            }
+            int remainingStock = Warehouse.stocked(Warehouse.scan(level, site, new Warehouse.Source(workshop.owner, supplyCenter)))
+                    .getOrDefault(Items.DIRT, 0);
+            return count(Items.DIRT) >= amount || remainingStock <= 0;
+        } catch (Wire.Problem ignored) {
+            return true;
         }
     }
 
     @Override
     public boolean gatherScaffoldMaterial(int amount) {
+        if (tickDescent()) {
+            return false;
+        }
+        if (recoveringScaffold) {
+            if (!cleanScaffolds()) {
+                return false;
+            }
+            recoveringScaffold = false;
+        }
         if (count(Items.DIRT) >= amount) {
             dirtTarget = null;
             unreachableSoil.clear();
@@ -1075,10 +1687,7 @@ final class FakePlayersWorker implements ConstructionWorker {
         }
         if (surveyedTerrain) {
             // Digging site soil is forbidden on surveyed terrain, so fetch scaffold dirt from approved supply chests!
-            if (fetchScaffoldDirtFromSupply(amount)) {
-                return count(Items.DIRT) >= amount;
-            }
-            return true;
+            return fetchScaffoldDirtStep(amount);
         }
         if (!scaffolds.isEmpty() && !cleanScaffolds()) {
             return false;
@@ -1113,7 +1722,7 @@ final class FakePlayersWorker implements ConstructionWorker {
         int before = count(Items.DIRT);
         var state = level.getBlockState(pos);
         var target = new BuildPlan.Target(pos, pos, state, Items.DIRT);
-        var result = mine(new WorkStep(target, state, true, true), -1, aim);
+        var result = mine(new WorkStep(target, state, true, true), optionalToolSlot(state), aim);
         if (result != null) {
             scaffoldDirtCollected += Math.max(0, count(Items.DIRT) - before);
             unreachableSoil.add(pos);
@@ -1168,6 +1777,14 @@ final class FakePlayersWorker implements ConstructionWorker {
         if (tickDescent()) {
             return null;
         }
+        if (jumpBlock != null) {
+            finishScaffoldJump();
+            return null;
+        }
+        if (scaffoldRoute != null && scaffoldRoute.boardGoal() != null) {
+            climbScaffold();
+            return null;
+        }
         if (!scaffolds.isEmpty() && !cleanScaffolds()) {
             return null;
         }
@@ -1181,12 +1798,33 @@ final class FakePlayersWorker implements ConstructionWorker {
         if (fabrication == null) {
             stocks = availableStock.get();
             Item substitute = Warehouse.substitute(steps.get(cursor));
-            var direct = rankedStock(stocks, Set.of(item));
-            if (!"craft".equals(choice) && !direct.isEmpty()) {
-                return fetchStock(direct, Warehouse.needs(steps, cursor));
+            Item primary = item;
+            if (hasPendingMultiChestTransfer()
+                    || !"craft".equals(choice) && stocks.stream().anyMatch(stock -> stock.has(primary))) {
+                Map<Item, Integer> wanted = Warehouse.fetchNeeds(steps, cursor);
+                Set<Item> baseKeys = Set.copyOf(wanted.keySet());
+                if (!step.remove()) {
+                    if (supplySlot(Items.IRON_SHOVEL) < 0 && supplySlot(Items.STONE_SHOVEL) < 0) {
+                        if (stocks.stream().anyMatch(stock -> stock.has(Items.IRON_SHOVEL))) {
+                            wanted.putIfAbsent(Items.IRON_SHOVEL, Items.IRON_SHOVEL.getMaxDamage());
+                        } else if (stocks.stream().anyMatch(stock -> stock.has(Items.STONE_SHOVEL))) {
+                            wanted.putIfAbsent(Items.STONE_SHOVEL, Items.STONE_SHOVEL.getMaxDamage());
+                        }
+                    }
+                    if (count(Items.DIRT) < 32 && stocks.stream().anyMatch(stock -> stock.has(Items.DIRT))) {
+                        wanted.putIfAbsent(Items.DIRT, 64);
+                    }
+                }
+                var candidates = rankedStock(stocks, step.remove() ? Set.of(primary)
+                        : (hasPendingMultiChestTransfer() ? wanted.keySet() : baseKeys));
+                if (!step.remove() && (supplySlot(step) < 0 || supplySlot(primary) < 0)) {
+                    // A stable sort keeps proximity order within each priority group.
+                    candidates = candidates.stream().sorted(Comparator.comparing(stock -> !stock.has(primary))).toList();
+                }
+                return fetchStock(candidates, wanted, !step.remove());
             }
             if (!"craft".equals(choice) && substitute != null) {
-                direct = rankedStock(stocks, Set.of(substitute));
+                var direct = rankedStock(stocks, Set.of(substitute));
                 if (!direct.isEmpty()) {
                     return fetchStock(direct, Map.of(substitute, 1));
                 }
@@ -1218,14 +1856,33 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private List<Warehouse.Stock> rankedStock(List<Warehouse.Stock> stocks, Set<Item> items) {
+        Vec3 npcPos = npc.position();
         return stocks.stream().filter(stock -> items.stream().anyMatch(stock::has))
-                .sorted(Comparator.comparingDouble(stock -> stock.pos().distSqr(npc.blockPosition()))).toList();
+                .sorted(Comparator.comparingDouble(stock -> stock.pos().distToCenterSqr(npcPos))).toList();
     }
 
     private JsonObject fetchStock(List<Warehouse.Stock> candidates, Map<Item, Integer> wanted) {
-        Warehouse.Stock stock = candidates.stream().filter(candidate -> candidate.pos().equals(stockTarget)).findFirst()
-                .orElseGet(() -> candidates.stream().filter(candidate -> !skippedStock.contains(candidate.pos())).findFirst().orElse(null));
+        return fetchStock(candidates, wanted, false);
+    }
+
+    private JsonObject fetchStock(List<Warehouse.Stock> candidates, Map<Item, Integer> wanted, boolean sweep) {
+        if (sweep && hasPendingMultiChestTransfer()) {
+            candidates = nearbySweepStock(candidates, wanted);
+        }
+        Warehouse.Stock stock = null;
+        for (Warehouse.Stock candidate : candidates) {
+            if (candidate.pos().equals(stockTarget)) {
+                stock = candidate;
+                break;
+            }
+            if (stock == null && !skippedStock.contains(candidate.pos())) {
+                stock = candidate;
+            }
+        }
         if (stock == null) {
+            if (sweep && hasPendingMultiChestTransfer()) {
+                return finishSupplySweep();
+            }
             skippedStock.clear();
             throw Wire.conflict("warehouse_unreachable", "我暂时走不到下一批材料所在的容器。");
         }
@@ -1233,33 +1890,115 @@ final class FakePlayersWorker implements ConstructionWorker {
             haltAction();
             stockTarget = stock.pos();
         }
+        BlockPos chest = stock.pos();
         Vec3 current = trackPosition();
-        Aim aim = chestAim(stock.pos(), current);
+        Aim aim = chestAim(chest, current);
         if (aim == null) {
-            String trouble = navigate(stock.pos(), current, feet -> chestAim(stock.pos(), feet) != null,
+            String trouble = navigate(chest, current, feet -> chestAim(chest, feet) != null,
                     "warehouse_unreachable");
-            if (trouble != null && !startDescent(stock.pos())) {
+            if (trouble != null && !startDescent(chest) && !startStepUpEscape(site.spawn())) {
                 skipStock(stock);
             }
             return null;
         }
-        var interaction = ForgeHooks.onRightClickBlock(actor, InteractionHand.MAIN_HAND, stock.pos(), aim.hit());
-        if (!level.mayInteract(actor, stock.pos()) || interaction.isCanceled()
+        lookAndSwing(aim);
+        var interaction = ForgeHooks.onRightClickBlock(actor, InteractionHand.MAIN_HAND, chest, aim.hit());
+        if (!level.mayInteract(actor, chest) || interaction.isCanceled()
                 || interaction.getUseBlock() == Event.Result.DENY) {
             skipStock(stock);
             return null;
         }
-        lookAndSwing(aim);
         JsonObject transfer = Warehouse.transfer(stock, npc.getInventory(), wanted);
         if (transfer.getAsJsonObject("items").entrySet().isEmpty()) {
+            if (sweep && hasPendingMultiChestTransfer()) {
+                skipStock(stock);
+                return nearbySweepStock(candidates, wanted).isEmpty() ? finishSupplySweep() : null;
+            }
             throw Wire.conflict("warehouse_inventory_full", "我的背包暂时装不下这批材料。");
         }
         transfer.add("npc_position", Wire.position(npc.blockPosition()));
         transfer.addProperty("reach", aim.distance());
         haltAction();
+        if (sweep) {
+            if (pendingMultiChestTransfer == null) {
+                pendingMultiChestTransfer = transfer;
+            } else {
+                JsonObject totals = pendingMultiChestTransfer.getAsJsonObject("items");
+                for (var item : transfer.getAsJsonObject("items").entrySet()) {
+                    int previous = totals.has(item.getKey()) ? totals.get(item.getKey()).getAsInt() : 0;
+                    totals.addProperty(item.getKey(), previous + item.getValue().getAsInt());
+                }
+            }
+            visitedInThisSweep.add(chest);
+            pendingMultiChestTransfer.addProperty("containers_visited", ++multiChestVisitsInTrip);
+            var nearby = nearbySweepStock(candidates, wanted);
+            if (!nearby.isEmpty()) {
+                stockTarget = nearby.get(0).pos();
+                return null;
+            }
+            return finishSupplySweep();
+        }
         skippedStock.clear();
         stockTarget = null;
         return transfer;
+    }
+
+    boolean hasPendingMultiChestTransfer() {
+        return pendingMultiChestTransfer != null;
+    }
+
+    void clearBlockedScaffoldBases(BlockPos target) {
+        if (target != null) {
+            blockedScaffoldBases.remove(target);
+        }
+    }
+
+    private List<Warehouse.Stock> nearbySweepStock(List<Warehouse.Stock> candidates, Map<Item, Integer> wanted) {
+        if (multiChestVisitsInTrip >= 8) {
+            return List.of();
+        }
+        SimpleContainer cargo = npc.getInventory();
+        Map<Item, Integer> carried = Warehouse.carried(cargo);
+        Vec3 npcPos = npc.position();
+        return candidates.stream().filter(stock -> !visitedInThisSweep.contains(stock.pos())
+                && !skippedStock.contains(stock.pos())
+                && (stock.pos().equals(stockTarget) || stock.pos().distToCenterSqr(npcPos) <= 256.0)
+                && hasRoomForStock(stock, wanted, carried, cargo))
+                .sorted(Comparator.comparingDouble(chest -> chest.pos().distToCenterSqr(npcPos)))
+                .toList();
+    }
+
+    private boolean hasRoomForStock(Warehouse.Stock stock, Map<Item, Integer> wanted, Map<Item, Integer> carried,
+                                    SimpleContainer cargo) {
+        var items = stock.items();
+        for (int slot = 0; slot < items.getSlots(); slot++) {
+            ItemStack present = items.getStackInSlot(slot);
+            Item item = present.getItem();
+            int needed = wanted.getOrDefault(item, 0) - carried.getOrDefault(item, 0);
+            if (needed <= 0 || Warehouse.usable(present) <= 0) {
+                continue;
+            }
+            ItemStack available = items.extractItem(slot, Math.min(needed, present.getCount()), true);
+            if (Warehouse.usable(available) > 0 && Warehouse.room(cargo, available) >= available.getCount()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private JsonObject finishSupplySweep() {
+        JsonObject receipt = pendingMultiChestTransfer;
+        haltAction();
+        resetSupplySweep();
+        return receipt;
+    }
+
+    private void resetSupplySweep() {
+        pendingMultiChestTransfer = null;
+        visitedInThisSweep.clear();
+        multiChestVisitsInTrip = 0;
+        skippedStock.clear();
+        stockTarget = null;
     }
 
     @Override
@@ -1526,6 +2265,7 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private void resetFabrication() {
+        resetSupplySweep();
         fabrication = null;
         fabricationPickups = null;
         batchCursor = 0;
@@ -1582,11 +2322,66 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     @Override
+    public void setUpcomingTargets(List<BlockPos> targets) {
+        this.upcomingTargets = targets == null || targets.isEmpty() ? List.of() : List.copyOf(targets);
+    }
+
+    @Override
+    public void tickMotion() {
+        if (!available()) {
+            return;
+        }
+        long now = level.getGameTime();
+        if (descent != null || centeringGoal != null) {
+            npc.setSprinting(false);
+            return;
+        }
+        if (!sprintFooting()) {
+            npc.setSprinting(false);
+            if (nativeSprintPath != null && lastNativeMotionTick != now) {
+                updateNativeSprint();
+            } else if (!voxelWaypoints.isEmpty() && lastVoxelMotionTick != now) {
+                advanceSegmentedNavigation(voxelSpeed);
+            }
+            return;
+        }
+        if (nativeSprintPath != null) {
+            if (lastNativeMotionTick != now) {
+                updateNativeSprint();
+            }
+            return;
+        }
+        if (!voxelWaypoints.isEmpty()) {
+            if (lastVoxelMotionTick != now) {
+                advanceSegmentedNavigation(voxelSpeed);
+            }
+            return;
+        }
+        npc.setSprinting(false);
+    }
+
+    @Override
     public void tickLife(boolean idle) {
         if (!available()) {
             return;
         }
         walkThroughDoors();
+        if (!idle && descent != null) {
+            tickDescent();
+        } else if (!idle && !voxelWaypoints.isEmpty()) {
+            advanceSegmentedNavigation(voxelSpeed);
+        } else if (!idle && centeringGoal != null) {
+            applySprintState(false);
+            if (level.getGameTime() >= centeringDeadline || npc.position().distanceToSqr(centeringGoal) <= 0.012) {
+                centeringGoal = null;
+            } else {
+                npc.getMoveControl().setWantedPosition(centeringGoal.x, centeringGoal.y, centeringGoal.z, 0.85);
+            }
+        } else if (!idle) {
+            updateNativeSprint();
+        } else {
+            applySprintState(false);
+        }
         long now = level.getGameTime();
         if (ceremonyLook != null) {
             if (!idle) {
@@ -1608,7 +2403,15 @@ final class FakePlayersWorker implements ConstructionWorker {
             }
             return;
         }
-        if (!idle || surveyDestination != null || !npc.getNavigation().isDone()) {
+        if (!idle) {
+            return;
+        }
+        if (surveyDestination == null && site.spawn() != null
+                && npc.blockPosition().getY() > site.spawn().getY() + 2
+                && !npc.getNavigation().isDone()) {
+            npc.getNavigation().stop();
+        }
+        if (surveyDestination != null || !npc.getNavigation().isDone()) {
             return;
         }
         var player = level.getNearestPlayer(npc.getX(), npc.getY(), npc.getZ(), 4,
@@ -1627,16 +2430,26 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     private void walkThroughDoors() {
         Path path = npc.getNavigation().getPath();
-        boolean walking = path != null && !path.isDone();
-        restoreDoors(!walking);
-        if (!walking) {
-            return;
+        boolean nativeWalking = path != null && !path.isDone();
+        boolean manualWalking = !voxelWaypoints.isEmpty();
+        restoreDoors(!(nativeWalking || manualWalking));
+        if (nativeWalking) {
+            int next = path.getNextNodeIndex();
+            for (int i = Math.max(0, next - 2); i < Math.min(path.getNodeCount(), next + 3); i++) {
+                BlockPos node = path.getNode(i).asBlockPos();
+                if (openDoor(node) || openDoor(node.above())) {
+                    return;
+                }
+            }
         }
-        int next = path.getNextNodeIndex();
-        for (int i = Math.max(0, next - 2); i < Math.min(path.getNodeCount(), next + 3); i++) {
-            BlockPos node = path.getNode(i).asBlockPos();
-            if (openDoor(node) || openDoor(node.above())) {
-                return;
+        if (manualWalking) {
+            int start = Math.max(0, voxelWaypointIndex - 1);
+            int end = Math.min(voxelWaypoints.size(), voxelWaypointIndex + 3);
+            for (int i = start; i < end; i++) {
+                BlockPos node = voxelWaypoints.get(i);
+                if (openDoor(node) || openDoor(node.above())) {
+                    return;
+                }
             }
         }
     }
@@ -1662,8 +2475,23 @@ final class FakePlayersWorker implements ConstructionWorker {
                 || lower.getValue(DoorBlock.POWERED) || upper.getValue(DoorBlock.POWERED)) {
             return false;
         }
+        npc.setSprinting(false);
         door.setOpen(npc, level, lower, pos, true);
+        bumpWorldMutationEpoch();
         openDoors.put(pos, new OpenDoor(level.getBlockState(pos), level.getBlockState(pos.above())));
+        for (Direction side : Direction.Plane.HORIZONTAL) {
+            BlockPos sibling = pos.relative(side);
+            if (!openDoors.containsKey(sibling) && canUseDoor(sibling)) {
+                BlockState sibLower = level.getBlockState(sibling);
+                BlockState sibUpper = level.getBlockState(sibling.above());
+                if (sibLower.is(door) && sibUpper.is(door)
+                        && sibLower.getValue(DoorBlock.HALF) == DoubleBlockHalf.LOWER
+                        && sibUpper.getValue(DoorBlock.HALF) == DoubleBlockHalf.UPPER
+                        && sibLower.getValue(DoorBlock.OPEN)) {
+                    openDoors.put(sibling, new OpenDoor(sibLower, sibUpper));
+                }
+            }
+        }
         doorsOpened++;
         npc.swing(InteractionHand.MAIN_HAND);
         return true;
@@ -1694,6 +2522,7 @@ final class FakePlayersWorker implements ConstructionWorker {
             if (level.isUnobstructed(opened.lower().setValue(DoorBlock.OPEN, false), pos, CollisionContext.empty())
                     && level.isUnobstructed(opened.upper().setValue(DoorBlock.OPEN, false), pos.above(), CollisionContext.empty())) {
                 ((DoorBlock) opened.lower().getBlock()).setOpen(npc, level, opened.lower(), pos, false);
+                bumpWorldMutationEpoch();
                 doorsRestored++;
                 entries.remove();
             }
@@ -1734,10 +2563,29 @@ final class FakePlayersWorker implements ConstructionWorker {
         haltAction();
     }
 
+    private void restoreActorState() {
+        if (actor != null) {
+            actor.setShiftKeyDown(false);
+            if (npc != null) {
+                actor.setPos(npc.getX(), npc.getY(), npc.getZ());
+                actor.setYRot(npc.getYRot());
+                actor.setYHeadRot(npc.getYHeadRot());
+                actor.setYBodyRot(npc.yBodyRot);
+                actor.setXRot(npc.getXRot());
+                actor.setOnGround(npc.onGround());
+            }
+        }
+    }
+
     private Aim chestAim(BlockPos pos, Vec3 feet) {
-        actor.setPos(feet.x, feet.y, feet.z);
-        actor.setOnGround(npc.onGround());
-        return breakAim(pos, actor.getEyePosition());
+        try {
+            actor.setPos(feet.x, feet.y, feet.z);
+            actor.setOnGround(npc.onGround());
+            actor.setShiftKeyDown(false);
+            return breakAim(pos, actor.getEyePosition());
+        } finally {
+            restoreActorState();
+        }
     }
 
     private Vec3 trackPosition() {
@@ -1752,59 +2600,379 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private String navigate(BlockPos pos, Vec3 current, Predicate<Vec3> canAim, String unreachable, int above) {
+        return navigate(pos, current, canAim, (view, stance) -> true, unreachable, above);
+    }
+
+    private String navigate(BlockPos pos, Vec3 current, Predicate<Vec3> canAim,
+                            BiPredicate<VoxelWorldView, Vec3> safeStance, String unreachable, int above) {
         long now = level.getGameTime();
+        LiveVoxelView view = null;
+        if (npc.onGround() && destination == null && canAim.test(current) && canStand(stanceFeetPos())) {
+            view = new LiveVoxelView();
+            if (safeStance.test(view, current)) {
+                stopNavigation();
+                npc.setDeltaMovement(0, npc.getDeltaMovement().y, 0);
+                return null;
+            }
+        }
         if (deadline == 0) {
             deadline = now + MOVE_LIMIT_TICKS;
         }
         if (now >= deadline) {
             return "navigation_timeout";
         }
+        if (centeringGoal != null) {
+            if (now < centeringDeadline && current.distanceToSqr(centeringGoal) > 0.012) {
+                npc.getMoveControl().setWantedPosition(centeringGoal.x, centeringGoal.y, centeringGoal.z, 0.85);
+                return null;
+            }
+            centeringGoal = null;
+        }
         if (destination != null) {
-            if (advanceSegmentedNavigation(1.15)) {
+            if (advanceSegmentedNavigation(1.56)) {
                 return null;
             }
             if (!npc.getNavigation().isDone()) {
-                return null;
+                if (checkNativeNavigationStall(now)) {
+                    BlockPos retryGoal = destination;
+                    npc.getNavigation().stop();
+                    forceManualUntil = now + 120;
+                    if (startManualVoxelPath(retryGoal, 1.56)) {
+                        return null;
+                    }
+                    destination = null;
+                } else {
+                    updateNativeSprint();
+                    return null;
+                }
+            } else {
+                BlockPos arrived = destination;
+                destination = null;
+                applySprintState(false);
+                boolean aimReady = npc.onGround() && canAim.test(current);
+                if (aimReady && canStand(stanceFeetPos())) {
+                    view = new LiveVoxelView();
+                    if (safeStance.test(view, current)) {
+                        stopNavigation();
+                        npc.setDeltaMovement(0, npc.getDeltaMovement().y, 0);
+                        return null;
+                    }
+                }
+                Vec3 standPt = BuildTerrain.standPoint(level, arrived);
+                double distSqr = current.distanceToSqr(standPt);
+                if (npc.onGround() && !aimReady && Math.abs(current.y - standPt.y) <= 0.65
+                        && distSqr > 0.012 && distSqr <= 0.85
+                        && canAim.test(standPt)) {
+                    view = view != null ? view : new LiveVoxelView();
+                    if (safeStance.test(view, standPt)) {
+                        startCentering(standPt, now);
+                        return null;
+                    }
+                }
             }
         }
         // Vanilla ground navigation cannot create a path until the worker finishes a step or fall.
         if (!npc.onGround()) {
+            applySprintState(false);
             return null;
         }
-        int walkable = 0;
-        int visible = 0;
-        int reaches = 0;
         long searchStarted = BuildPerformance.clock();
         List<BlockPos> options = stances(pos, current, above);
-        performance.span(BuildPerformance.Span.STANCE_SEARCH, searchStarted);
+        if (options.isEmpty()) {
+            performance.span(BuildPerformance.Span.STANCE_SEARCH, searchStarted);
+            return unreachable;
+        }
+        view = view != null ? view : new LiveVoxelView();
+        BlockPos hereFeet = stanceFeetPos();
+        VoxelPathfinder.LocalDistanceField field = localDistanceField(view, hereFeet);
+        List<BlockPos> local = new ArrayList<>();
+        List<BlockPos> remaining = new ArrayList<>();
         for (BlockPos candidate : options) {
-            long stanceStarted = BuildPerformance.clock();
-            try {
-                if (!triedStances.add(candidate) || !canStand(candidate)) {
-                    continue;
-                }
-                walkable++;
-                if (!canAim.test(BuildTerrain.standPoint(level, candidate))) {
-                    continue;
-                }
-                visible++;
-            } finally {
-                performance.span(BuildPerformance.Span.STANCE_SEARCH, stanceStarted);
+            if (!triedStances.contains(candidate)) {
+                (field.isReachable(toSimPos(candidate)) ? local : remaining).add(candidate);
             }
-            long pathStarted = BuildPerformance.clock();
-            boolean startedPath = moveAlongNativeOrVoxelPath(candidate, 1.15);
-            performance.span(BuildPerformance.Span.PATH_SEARCH, pathStarted);
-            if (startedPath) {
-                reaches++;
-                destination = candidate;
-                return null;
+        }
+        if (upcomingTargets.isEmpty()) {
+            local.sort(Comparator.comparingDouble(candidate -> field.costTo(toSimPos(candidate))));
+        } else {
+            List<BlockPos> airUpcoming = collectAirUpcomingTargets();
+            if (airUpcoming.isEmpty()) {
+                local.sort(Comparator.comparingDouble(candidate -> field.costTo(toSimPos(candidate))));
+            } else {
+                double minDist = Double.POSITIVE_INFINITY;
+                for (BlockPos candidate : local) {
+                    double d = field.costTo(toSimPos(candidate));
+                    if (d < minDist) {
+                        minDist = d;
+                    }
+                }
+                double detourLimit = minDist + 3.0;
+                Map<BlockPos, Double> scores = new HashMap<>(local.size() * 2);
+                for (BlockPos candidate : local) {
+                    double dist = field.costTo(toSimPos(candidate));
+                    double bonus = dist <= detourLimit ? 0.75 * countQuickCoReachable(candidate, airUpcoming) : 0.0;
+                    scores.put(candidate, dist - bonus);
+                }
+                local.sort(Comparator.<BlockPos>comparingDouble(scores::get)
+                        .thenComparingDouble(candidate -> field.costTo(toSimPos(candidate))));
             }
+        }
+        performance.span(BuildPerformance.Span.STANCE_SEARCH, searchStarted);
+        List<BlockPos> visibleLocal = new ArrayList<>(6);
+        for (BlockPos candidate : local) {
+            if (hasStanceAim(view, candidate, canAim)) {
+                visibleLocal.add(candidate);
+                if (visibleLocal.size() == 6) {
+                    if (tryLocalStances(view, field, visibleLocal, current, safeStance, now)) {
+                        return null;
+                    }
+                    visibleLocal.clear();
+                }
+            }
+        }
+        if (tryLocalStances(view, field, visibleLocal, current, safeStance, now)
+                || tryRemainingStances(view, hereFeet, pos, remaining, canAim, safeStance, now)) {
+            return null;
         }
         if (site.worldCopy()) {
-            ForgeBridge.LOGGER.info("site_navigation_unreachable {} walkable={} visible={} reachable_paths={}",
-                    unreachable, walkable, visible, reaches);
+            ForgeBridge.LOGGER.info("site_navigation_unreachable {} local_stances={} remaining_stances={}",
+                    unreachable, local.size(), remaining.size());
         }
         return unreachable;
+    }
+
+    private List<BlockPos> collectAirUpcomingTargets() {
+        int limit = Math.min(20, upcomingTargets.size());
+        List<BlockPos> air = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            BlockPos target = upcomingTargets.get(i);
+            if (level.hasChunkAt(target) && level.getBlockState(target).isAir()) {
+                air.add(target);
+            }
+        }
+        return air;
+    }
+
+    private int countQuickCoReachable(BlockPos cand, List<BlockPos> airUpcoming) {
+        double eyeX = cand.getX() + 0.5;
+        double eyeY = cand.getY() + VoxelReach.EYE_HEIGHT;
+        double eyeZ = cand.getZ() + 0.5;
+        final double maxDistSqr = 4.25 * 4.25;
+        int count = 0;
+        for (BlockPos target : airUpcoming) {
+            if (target.getX() == cand.getX() && target.getZ() == cand.getZ()
+                    && (target.getY() == cand.getY() || target.getY() == cand.getY() + 1)) {
+                continue;
+            }
+            double dx = (target.getX() + 0.5) - eyeX;
+            double dy = (target.getY() + 0.5) - eyeY;
+            double dz = (target.getZ() + 0.5) - eyeZ;
+            if (dx * dx + dy * dy + dz * dz <= maxDistSqr) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean hasStanceAim(VoxelWorldView view, BlockPos candidate, Predicate<Vec3> canAim) {
+        long started = BuildPerformance.clock();
+        try {
+            return view.canStand(toSimPos(candidate)) && canAim.test(standPoint(view, candidate));
+        } finally {
+            performance.span(BuildPerformance.Span.STANCE_SEARCH, started);
+        }
+    }
+
+    private boolean tryLocalStances(VoxelWorldView view, VoxelPathfinder.LocalDistanceField field,
+                                    List<BlockPos> visible, Vec3 current,
+                                    BiPredicate<VoxelWorldView, Vec3> safeStance, long now) {
+        for (BlockPos candidate : visible) {
+            triedStances.add(candidate);
+            Vec3 point = standPoint(view, candidate);
+            if (!safeStance.test(view, point)) {
+                continue;
+            }
+            SimPos simCandidate = toSimPos(candidate);
+            if (simCandidate.equals(field.origin())) {
+                if (current.distanceToSqr(point) > 0.012) {
+                    startCentering(point, now);
+                    return true;
+                }
+            } else if (startVoxelPath(view, field.pathTo(simCandidate), 1.56)) {
+                destination = candidate;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean tryRemainingStances(VoxelWorldView view, BlockPos origin, BlockPos target,
+                                        List<BlockPos> remaining, Predicate<Vec3> canAim,
+                                        BiPredicate<VoxelWorldView, Vec3> safeStance, long now) {
+        List<SimPos> goals = new ArrayList<>();
+        for (BlockPos candidate : remaining) {
+            if (hasStanceAim(view, candidate, canAim)) {
+                goals.add(toSimPos(candidate));
+            }
+        }
+        long started = BuildPerformance.clock();
+        try {
+            while (!goals.isEmpty()) {
+                var path = VoxelPathfinder.findPathToAny(view, toSimPos(origin), goals, toSimPos(target),
+                        VoxelPathfinder.MAX_STEPS);
+                if (!path.reachable() || path.goal() == null) {
+                    break;
+                }
+                goals.remove(path.goal());
+                BlockPos chosen = toBlockPos(path.goal());
+                triedStances.add(chosen);
+                if (safeStance.test(view, standPoint(view, chosen)) && startVoxelPath(view, path.waypoints(), 1.56)) {
+                    destination = chosen;
+                    return true;
+                }
+            }
+            // Vanilla can still traverse some modded geometry unavailable to the voxel model.
+            if (now >= forceManualUntil) {
+                for (SimPos goal : goals.subList(0, Math.min(4, goals.size()))) {
+                    BlockPos candidate = toBlockPos(goal);
+                    Path direct = npc.getNavigation().createPath(candidate, 0);
+                    if (direct != null && direct.canReach() && insideSite(direct)
+                            && safeStance.test(view, standPoint(view, candidate)) && startNativePath(direct, 1.56)) {
+                        triedStances.add(candidate);
+                        destination = candidate;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } finally {
+            performance.span(BuildPerformance.Span.PATH_SEARCH, started);
+        }
+    }
+
+    private void startCentering(Vec3 point, long now) {
+        stopNavigation();
+        centeringGoal = point;
+        centeringDeadline = now + 20;
+        npc.getMoveControl().setWantedPosition(point.x, point.y, point.z, 0.85);
+    }
+
+    private boolean startStepUpEscape(BlockPos eventualGoal) {
+        if (!npc.onGround() || eventualGoal == null) {
+            return false;
+        }
+        int carriedDirt = site.survival() ? count(Items.DIRT) : 16;
+        if (carriedDirt <= 0) {
+            return false;
+        }
+        BlockPos here = stanceFeetPos();
+        SimPos simGoal = toSimPos(eventualGoal);
+        VoxelWorldView view = voxelView();
+        if (VoxelPathfinder.findPathToAny(
+                view, toSimPos(here), List.of(simGoal), simGoal, VoxelPathfinder.MAX_STEPS
+        ).reachable()) {
+            return false;
+        }
+        Set<SimPos> island = VoxelPathfinder.reachableWithinRadius(view, toSimPos(here), 16, 256).keySet();
+        if (island.isEmpty() || island.size() >= 240) {
+            return false;
+        }
+        int maxRise = Math.min(5, carriedDirt);
+        List<ScaffoldRoute> candidates = new ArrayList<>();
+        for (SimPos cell : island) {
+            BlockPos base = toBlockPos(cell);
+            if (!canTravelAt(base) || !canTravelAt(base.above()) || !canStand(base)
+                    || BuildTerrain.standPoint(level, base).y < base.getY() - 0.125) {
+                continue;
+            }
+            for (Direction side : Direction.Plane.HORIZONTAL) {
+                int nx = cell.x() + side.getStepX();
+                int nz = cell.z() + side.getStepZ();
+                for (int rise = 1; rise <= maxRise; rise++) {
+                    int workY = cell.y() + rise;
+                    int boardY = workY + 1;
+                    SimPos simBoard = new SimPos(nx, boardY, nz);
+                    if (island.contains(simBoard)) {
+                        continue;
+                    }
+                    BlockPos board = toBlockPos(simBoard);
+                    if (!canTravelAt(board) || !canTravelAt(board.above()) || !canStand(board)) {
+                        continue;
+                    }
+                    boolean columnClear = true;
+                    for (int y = cell.y(); y < workY; y++) {
+                        if (!scaffoldCell(new BlockPos(cell.x(), y, cell.z()))) {
+                            columnClear = false;
+                            break;
+                        }
+                    }
+                    BlockPos topFeet = new BlockPos(cell.x(), workY, cell.z());
+                    if (!columnClear || !freeColumn(topFeet) || !freeTravelColumn(topFeet.above())) {
+                        continue;
+                    }
+                    candidates.add(new ScaffoldRoute(base, workY, board));
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return false;
+        }
+        candidates.sort(Comparator.comparingInt((ScaffoldRoute r) -> r.workY() - r.base().getY())
+                .thenComparingDouble(r -> r.base().distSqr(here)));
+        Map<BlockPos, Boolean> boardEscapes = new LinkedHashMap<>();
+        for (ScaffoldRoute cand : candidates) {
+            BlockPos board = cand.boardGoal();
+            boolean escapes = boardEscapes.computeIfAbsent(board, b ->
+                    VoxelPathfinder.findPathToAny(
+                            view, toSimPos(b), List.of(simGoal), simGoal, VoxelPathfinder.MAX_STEPS
+                    ).reachable());
+            if (!escapes) {
+                continue;
+            }
+            if (cand.base().equals(here)) {
+                haltAction();
+                scaffoldRoute = cand;
+                deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
+                return true;
+            }
+            haltAction();
+            if (moveAlongNativeOrVoxelPath(cand.base(), 1.0)) {
+                destination = cand.base();
+                scaffoldRoute = cand;
+                deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private BlockPos stanceFeetAt(Vec3 stance) {
+        BlockPos raw = BlockPos.containing(stance.x, stance.y + 0.05, stance.z);
+        if (level.hasChunkAt(raw)) {
+            var rawShape = level.getBlockState(raw).getCollisionShape(level, raw);
+            if (!rawShape.isEmpty() && rawShape.max(Direction.Axis.Y) <= 0.5625 && stance.y >= raw.getY() + 0.35) {
+                return raw.above();
+            }
+        }
+        return raw;
+    }
+
+    private boolean wouldSeverRoofEscape(BlockPos feet, BlockPos removingScaffold) {
+        return wouldSeverRoofEscape(voxelView(), feet, removingScaffold);
+    }
+
+    private boolean wouldSeverRoofEscape(VoxelWorldView view, BlockPos feet, BlockPos removingScaffold) {
+        SimPos removingSim = toSimPos(removingScaffold);
+        VoxelWorldView afterRemoval = SimConstructionSafety.withHypotheticalPlacement(
+                view, removingSim, SimBlockState.AIR);
+        return !SimConstructionSafety.canEscapeChamber(
+                afterRemoval,
+                toSimPos(site.spawn()),
+                site.area().max().getY(),
+                sp -> !sp.equals(removingSim) && stillScaffold(toBlockPos(sp)),
+                toSimPos(feet),
+                maxSafeDrop()
+        );
     }
 
     private boolean startDescent(BlockPos target) {
@@ -1812,13 +2980,39 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private boolean startDescent(BlockPos target, boolean scaffoldCleanup) {
-        BlockPos here = npc.blockPosition();
+        BlockPos here = stanceFeetPos();
         if (!npc.onGround() || here.getY() < target.getY() + 2) {
             return false;
         }
+        // 1. If an active scaffold column tip is reachable along this roof/platform, walk to it and mine down!
+        if (!scaffoldCleanup && !scaffolds.isEmpty() && !stillScaffold(here.below())) {
+            List<BlockPos> tips = scaffolds.keySet().stream()
+                    .filter(this::stillScaffold)
+                    .filter(sc -> !stillScaffold(sc.above()) && sc.above().getY() > target.getY() && canStand(sc.above()))
+                    .map(BlockPos::above)
+                    .sorted(Comparator.comparingDouble(tip -> tip.distSqr(here)))
+                    .toList();
+            for (BlockPos tip : tips) {
+                haltAction();
+                if (startManualVoxelPath(tip, 1.0) || moveAlongNativeOrVoxelPath(tip, 1.0)) {
+                    destination = tip;
+                    deadline = level.getGameTime() + MOVE_LIMIT_TICKS;
+                    recoveringScaffold = true;
+                    return true;
+                }
+            }
+        }
+        // 2. Search reachable roof/platform edges up to radius 16 for safe multi-hop drops (1..maxSafeDrop).
         int maxDrop = maxSafeDrop();
         List<Descent> options = new ArrayList<>();
-        for (BlockPos edge : BlockPos.withinManhattan(here, 6, 1, 6)) {
+        Set<BlockPos> candidateEdges = new LinkedHashSet<>();
+        for (BlockPos localEdge : BlockPos.withinManhattan(here, 6, 1, 6)) {
+            candidateEdges.add(localEdge.immutable());
+        }
+        VoxelWorldView view = voxelView();
+        VoxelPathfinder.reachableWithinRadius(view, toSimPos(here), 32, 900)
+                .keySet().forEach(sp -> candidateEdges.add(toBlockPos(sp)));
+        for (BlockPos edge : candidateEdges) {
             // An NPC already standing on a roof stair can step off it without a path to its center.
             boolean occupiedEdge = scaffoldCleanup && edge.equals(here);
             if (!canTravelAt(edge) || !canStand(edge) && !occupiedEdge) {
@@ -1830,34 +3024,38 @@ final class FakePlayersWorker implements ConstructionWorker {
                     continue;
                 }
                 BlockPos landing = descentLanding(air, maxDrop);
-                if (landing != null && edge.getY() - landing.getY() >= 2 && landing.getY() < here.getY()
-                        && (!scaffoldCleanup || chestAim(target, BuildTerrain.standPoint(level, landing)) != null)) {
-                    options.add(new Descent(edge.immutable(), landing, level.getGameTime() + 110));
+                if (landing != null && edge.getY() - landing.getY() >= 1 && landing.getY() < here.getY()
+                        && (!scaffoldCleanup || chestAim(target, BuildTerrain.standPoint(level, landing)) != null)
+                        && SimConstructionSafety.canEscapeChamber(
+                                view, toSimPos(site.spawn()), site.area().max().getY(),
+                                sp -> stillScaffold(toBlockPos(sp)), toSimPos(landing), maxDrop)) {
+                    options.add(new Descent(edge.immutable(), landing, level.getGameTime() + MOVE_LIMIT_TICKS));
                 }
             }
         }
         options.sort(Comparator.comparingDouble(option -> option.edge().distSqr(here)
-                + 0.35 * option.landing().distSqr(target)));
+                + 0.35 * option.landing().distSqr(target)
+                + (option.landing().getY() - target.getY()) * 4.0));
         for (Descent option : options) {
             if (option.edge().equals(here)) {
                 haltAction();
                 descent = option;
+                descentEdgeSince = 0;
                 return true;
             }
-            Path path = npc.getNavigation().createPath(option.edge(), 0);
-            if (path != null && path.canReach() && insideSite(path)) {
-                haltAction();
-                if (npc.getNavigation().moveTo(path, 0.9)) {
-                    descent = option;
-                    return true;
-                }
+            haltAction();
+            if (startManualVoxelPath(option.edge(), 0.95) || moveAlongNativeOrVoxelPath(option.edge(), 0.95)) {
+                destination = option.edge();
+                descent = option;
+                descentEdgeSince = 0;
+                return true;
             }
         }
         return false;
     }
 
     private int maxSafeDrop() {
-        return npc.getHealth() >= 8 ? 6 : 3;
+        return npc.getHealth() >= 14 ? 5 : 3;
     }
 
     private BlockPos descentLanding(BlockPos top, int maxDrop) {
@@ -1874,43 +3072,100 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private boolean freeTravelColumn(BlockPos feet) {
-        return canTravelAt(feet) && canTravelAt(feet.above()) && level.hasChunkAt(feet)
-                && level.isInWorldBounds(feet.above()) && level.getBlockState(feet).isAir()
-                && level.getBlockState(feet.above()).isAir();
+        if (!canTravelAt(feet) || !canTravelAt(feet.above())
+                || !level.hasChunkAt(feet) || !level.isInWorldBounds(feet.above())) {
+            return false;
+        }
+        BlockState lower = level.getBlockState(feet);
+        BlockState upper = level.getBlockState(feet.above());
+        return lower.getFluidState().isEmpty() && !WorldObservation.hazard(lower)
+                && lower.getCollisionShape(level, feet).isEmpty()
+                && upper.getFluidState().isEmpty() && !WorldObservation.hazard(upper)
+                && upper.getCollisionShape(level, feet.above()).isEmpty();
     }
 
     private boolean tickDescent() {
         if (descent == null) {
             return false;
         }
-        BlockPos here = npc.blockPosition();
+        npc.setSprinting(false);
+        long now = level.getGameTime();
+        BlockPos here = stanceFeetPos();
         if (npc.onGround() && here.getY() <= descent.landing().getY()
-                || level.getGameTime() >= descent.deadline()) {
+                || now >= descent.deadline()) {
             if (here.getY() > descent.landing().getY()) {
                 triedDescents.add(new BlockPos(descent.landing().getX(), descent.edge().getY(), descent.landing().getZ()));
             }
             descent = null;
+            descentEdgeSince = 0;
             haltAction();
             return false;
         }
-        if (!npc.getNavigation().isDone()) {
+        if (advanceSegmentedNavigation(0.95) || !npc.getNavigation().isDone()) {
             return true;
         }
+        BlockPos shaft = new BlockPos(descent.landing().getX(), descent.edge().getY(), descent.landing().getZ());
         if (here.getY() >= descent.edge().getY()) {
-            BlockPos shaft = new BlockPos(descent.landing().getX(), descent.edge().getY(), descent.landing().getZ());
             boolean safe = canStand(descent.landing());
             for (BlockPos pos = shaft; safe && pos.getY() >= descent.landing().getY(); pos = pos.below()) {
                 safe = freeTravelColumn(pos);
             }
-            if (!safe || !here.equals(descent.edge()) && !here.equals(shaft)) {
+            if (!safe) {
                 triedDescents.add(shaft);
                 descent = null;
+                descentEdgeSince = 0;
+                haltAction();
+                return false;
+            }
+            if (!here.equals(descent.edge()) && !here.equals(shaft)) {
+                if (Math.abs(here.getY() - descent.edge().getY()) <= 1 && here.distSqr(descent.edge()) <= 5.0) {
+                    if (descentEdgeSince == 0) {
+                        descentEdgeSince = now;
+                    }
+                    if (now - descentEdgeSince <= 35) {
+                        Vec3 edgePt = BuildTerrain.standPoint(level, descent.edge());
+                        npc.getMoveControl().setWantedPosition(edgePt.x, edgePt.y, edgePt.z, 0.95);
+                        return true;
+                    }
+                }
+                triedDescents.add(shaft);
+                descent = null;
+                descentEdgeSince = 0;
+                haltAction();
+                return false;
+            }
+            if (descentEdgeSince == 0) {
+                descentEdgeSince = now;
+            } else if (now - descentEdgeSince > 45) {
+                triedDescents.add(shaft);
+                descent = null;
+                descentEdgeSince = 0;
                 haltAction();
                 return false;
             }
         }
+        int stepX = Integer.signum(descent.landing().getX() - descent.edge().getX());
+        int stepZ = Integer.signum(descent.landing().getZ() - descent.edge().getZ());
         Vec3 landing = BuildTerrain.standPoint(level, descent.landing());
-        npc.getMoveControl().setWantedPosition(landing.x, landing.y, landing.z, 0.9);
+        if (!npc.onGround()) {
+            npc.getMoveControl().setWantedPosition(landing.x, landing.y, landing.z, 0.35);
+            Vec3 dv = npc.getDeltaMovement();
+            double steerX = Mth.clamp((landing.x - npc.getX()) * 0.30, -0.08, 0.08);
+            double steerZ = Mth.clamp((landing.z - npc.getZ()) * 0.30, -0.08, 0.08);
+            npc.setDeltaMovement(steerX, dv.y, steerZ);
+            return true;
+        }
+        npc.getMoveControl().setWantedPosition(
+                landing.x + 0.16 * stepX,
+                landing.y,
+                landing.z + 0.16 * stepZ,
+                0.75
+        );
+        Vec3 dv = npc.getDeltaMovement();
+        if (descentEdgeSince > 0 && now - descentEdgeSince >= 10 && Math.hypot(dv.x, dv.z) < 0.04) {
+            npc.push(0.07 * stepX, 0.0, 0.07 * stepZ);
+            npc.hasImpulse = true;
+        }
         return true;
     }
 
@@ -1920,136 +3175,587 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     @Override
     public boolean canNavigateTo(BlockPos feet) {
-        if (npc == null || !site.area().contains(feet) || !canStand(feet)) return false;
-        if (npc.blockPosition().equals(feet)) return true;
+        if (npc == null || !canTravelAt(feet) || !canTravelAt(feet.above()) || !canStand(feet)) return false;
+        BlockPos here = stanceFeetPos();
+        if (here.equals(feet)) return true;
         Path path = npc.getNavigation().createPath(feet, 0);
         if (path != null && path.canReach() && insideSite(path)) {
             return true;
         }
-        return VoxelPathfinder.findPath(
-                voxelView(), toSimPos(npc.blockPosition()), toSimPos(feet), VoxelPathfinder.MAX_STEPS
+        SimPos goal = toSimPos(feet);
+        return VoxelPathfinder.findPathToAny(
+                voxelView(), toSimPos(here), List.of(goal), goal, VoxelPathfinder.MAX_STEPS
         ).reachable();
     }
 
-    private static SimPos toSimPos(BlockPos p) {
+    static SimPos toSimPos(BlockPos p) {
         return new SimPos(p.getX(), p.getY(), p.getZ());
     }
 
-    private static BlockPos toBlockPos(SimPos p) {
+    static BlockPos toBlockPos(SimPos p) {
         return new BlockPos(p.x(), p.y(), p.z());
     }
 
-    private boolean moveAlongNativeOrVoxelPath(BlockPos goal, double speed) {
-        Path direct = npc.getNavigation().createPath(goal, 0);
-        if (direct != null && direct.canReach() && insideSite(direct) && npc.getNavigation().moveTo(direct, speed)) {
-            voxelWaypoints = List.of();
-            voxelWaypointIndex = 0;
-            return true;
-        }
-        VoxelPathfinder.PathResult voxelPath = VoxelPathfinder.findPath(
-                voxelView(), toSimPos(npc.blockPosition()), toSimPos(goal), VoxelPathfinder.MAX_STEPS
-        );
-        if (!voxelPath.reachable() || voxelPath.waypoints().size() < 2) {
+    private boolean checkNativeNavigationStall(long now) {
+        Vec3 cur = npc.position();
+        if (navCheckPos == null || now < navCheckTick) {
+            navCheckPos = cur;
+            navCheckTick = now + 24;
             return false;
         }
-        List<BlockPos> converted = new ArrayList<>(voxelPath.waypoints().size());
-        for (SimPos sp : voxelPath.waypoints()) {
-            converted.add(toBlockPos(sp));
+        boolean stalled = cur.distanceToSqr(navCheckPos) < 0.12;
+        navCheckPos = cur;
+        navCheckTick = now + 24;
+        return stalled;
+    }
+
+    private boolean reachedVoxelWaypoint(BlockPos wp) {
+        return reachedVoxelWaypoint(wp, false);
+    }
+
+    private boolean reachedVoxelWaypoint(BlockPos wp, boolean passThrough) {
+        Vec3 pt = BuildTerrain.standPoint(level, wp);
+        double dx = Math.abs(npc.getX() - pt.x);
+        double dz = Math.abs(npc.getZ() - pt.z);
+        double dy = Math.abs(npc.getY() - pt.y);
+        if (passThrough) {
+            double radius = npc.isSprinting() ? 0.56 : 0.42;
+            return npc.onGround() && dy <= 0.1 && dx * dx + dz * dz <= radius * radius;
         }
-        voxelWaypoints = List.copyOf(converted);
-        voxelWaypointIndex = 1;
+        return dx <= 0.18 && dz <= 0.18 && (npc.onGround() ? dy <= 0.65 : dy <= 0.12);
+    }
+
+    private void applySprintState(boolean allowSprint) {
+        if (npc != null) {
+            npc.setSprinting(allowSprint && sprintFooting());
+        }
+    }
+
+    private boolean sprintFooting() {
+        if (!npc.onGround() || npc.isInWaterOrBubble() || npc.isInLava() || descent != null
+                || jumpBlock != null || scaffoldRoute != null || recoveringScaffold
+                || cleaningScaffolds && !scaffolds.isEmpty()
+                || scaffolds.containsKey(npc.blockPosition().below())) {
+            return false;
+        }
+        return fullSprintFloor(stanceFeetPos().below());
+    }
+
+    private boolean fullSprintFloor(BlockPos pos) {
+        if (!level.hasChunkAt(pos) || scaffolds.containsKey(pos)) {
+            return false;
+        }
+        BlockState state = level.getBlockState(pos);
+        Block block = state.getBlock();
+        var shape = state.getCollisionShape(level, pos);
+        if (block instanceof StairBlock || block instanceof FenceBlock || block instanceof WallBlock
+                || block instanceof TrapDoorBlock || block instanceof FenceGateBlock
+                || !state.getFluidState().isEmpty() || WorldObservation.hazard(state) || shape.isEmpty()) {
+            return false;
+        }
+        boolean sturdyTop = shape.max(Direction.Axis.Y) == 1.0 && state.isFaceSturdy(level, pos, Direction.UP);
+        boolean nearFullFloor = shape.max(Direction.Axis.Y) >= 0.875 && shape.min(Direction.Axis.Y) <= 0.01;
+        return sturdyTop || nearFullFloor;
+    }
+
+    private boolean alignedForSprint(Vec3 target) {
+        Vec3 delta = target.subtract(npc.position());
+        if (delta.horizontalDistanceSqr() < 1.0E-4) {
+            return false;
+        }
+        double targetYaw = Math.toDegrees(Math.atan2(delta.z, delta.x)) - 90.0;
+        if (Math.abs(Mth.wrapDegrees(npc.getYRot() - targetYaw)) > 55.0) {
+            return false;
+        }
+        Vec3 motion = npc.getDeltaMovement();
+        if (motion.horizontalDistanceSqr() < 0.05 * 0.05) {
+            return true;
+        }
+        double motionYaw = Math.toDegrees(Math.atan2(motion.z, motion.x)) - 90.0;
+        return Math.abs(Mth.wrapDegrees(motionYaw - targetYaw)) <= 55.0;
+    }
+
+    private boolean isClosedDoorOrGate(BlockPos pos) {
+        if (!level.hasChunkAt(pos)) {
+            return false;
+        }
+        BlockState state = level.getBlockState(pos);
+        return (state.getBlock() instanceof DoorBlock || state.getBlock() instanceof FenceGateBlock)
+                && !state.getValue(BlockStateProperties.OPEN);
+    }
+
+    private boolean hasNearbyClosedDoor() {
+        BlockPos here = npc.blockPosition();
+        Vec3 position = npc.position();
+        for (BlockPos pos : BlockPos.betweenClosed(here.offset(-2, -1, -2), here.offset(2, 2, 2))) {
+            if (!pos.closerToCenterThan(position, 1.85)) {
+                continue;
+            }
+            if (isClosedDoorOrGate(pos)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean safeSprintAhead(Vec3 target, double lookAhead) {
+        Vec3 origin = npc.position();
+        Vec3 horiz = target.subtract(origin).multiply(1, 0, 1);
+        if (horiz.lengthSqr() < 1.0E-4 || lookAhead <= 0.05) {
+            return false;
+        }
+        Vec3 direction = horiz.normalize();
+        double halfWidth = 0.38;
+        AABB body = new AABB(origin.x - halfWidth, origin.y + 0.13, origin.z - halfWidth,
+                origin.x + halfWidth, origin.y + VoxelReach.ACTOR_HEIGHT, origin.z + halfWidth);
+        if (!level.noCollision(npc, body.expandTowards(direction.scale(lookAhead)))) {
+            return false;
+        }
+        double footHalfWidth = 0.22;
+        Set<BlockPos> checked = new HashSet<>();
+        for (int step = 0; step <= 5; step++) {
+            Vec3 point = origin.add(direction.scale(lookAhead * step / 5));
+            BlockPos center = BlockPos.containing(point.x, point.y + 0.1, point.z);
+            BlockPos min = BlockPos.containing(point.x - footHalfWidth, center.getY(), point.z - footHalfWidth);
+            BlockPos max = BlockPos.containing(point.x + footHalfWidth, center.getY(), point.z + footHalfWidth);
+            for (BlockPos feet : BlockPos.betweenClosed(min, max)) {
+                if (!checked.add(feet.immutable())) {
+                    continue;
+                }
+                if (!canTravelAt(feet) || !fullSprintFloor(feet.below()) || !guardedSprintCell(feet)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean guardedSprintCell(BlockPos feet) {
+        for (Direction side : Direction.Plane.HORIZONTAL) {
+            BlockPos edge = feet.relative(side);
+            if (!level.hasChunkAt(edge)) {
+                return false;
+            }
+            BlockState edgeState = level.getBlockState(edge);
+            if (!edgeState.getFluidState().isEmpty() || WorldObservation.hazard(edgeState)) {
+                return false;
+            }
+            var guard = edgeState.getCollisionShape(level, edge);
+            if (!guard.isEmpty() && guard.max(Direction.Axis.Y) >= 0.75) {
+                continue;
+            }
+            if (!guard.isEmpty()) {
+                continue;
+            }
+            boolean supportedWithinTwoBlocks = false;
+            for (int drop = 1; drop <= 3; drop++) {
+                BlockPos check = edge.below(drop);
+                if (!level.hasChunkAt(check)) {
+                    break;
+                }
+                BlockState state = level.getBlockState(check);
+                if (!state.getFluidState().isEmpty() || WorldObservation.hazard(state)) {
+                    break;
+                }
+                if (!state.getCollisionShape(level, check).isEmpty()) {
+                    supportedWithinTwoBlocks = true;
+                    break;
+                }
+            }
+            if (!supportedWithinTwoBlocks) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void updateNativeSprint() {
+        lastNativeMotionTick = level.getGameTime();
+        Path path = npc.getNavigation().getPath();
+        if (path == null || path != nativeSprintPath || path.isDone()) {
+            applySprintState(false);
+            return;
+        }
+        Vec3 end = BuildTerrain.standPoint(level, path.getTarget());
+        double endDistance = end.subtract(npc.position()).horizontalDistance();
+        boolean footing = sprintFooting();
+        int next = path.getNextNodeIndex();
+        double flatRunRemaining = 0.0;
+        Vec3 lookPoint = null;
+        if (footing && next >= 0 && next < path.getNodeCount()) {
+            BlockPos here = stanceFeetPos();
+            int lastFlatIdx = -1;
+            for (int i = next; i < path.getNodeCount(); i++) {
+                BlockPos node = path.getNode(i).asBlockPos();
+                if (node.getY() != here.getY() || scaffolds.containsKey(node.below())
+                        || isClosedDoorOrGate(node) || isClosedDoorOrGate(node.above())) {
+                    break;
+                }
+                lastFlatIdx = i;
+            }
+            if (lastFlatIdx >= next) {
+                Vec3 flatEndPoint = BuildTerrain.standPoint(level, path.getNode(lastFlatIdx).asBlockPos());
+                flatRunRemaining = flatEndPoint.subtract(npc.position()).horizontalDistance();
+                int lookIdx = Math.min(lastFlatIdx, next + 2);
+                int maxLookIdx = Math.min(lastFlatIdx, next + 4);
+                lookPoint = BuildTerrain.standPoint(level, path.getNode(lookIdx).asBlockPos());
+                while (lookIdx < maxLookIdx && lookPoint.subtract(npc.position()).horizontalDistanceSqr() < 2.25 * 2.25) {
+                    lookIdx++;
+                    lookPoint = BuildTerrain.standPoint(level, path.getNode(lookIdx).asBlockPos());
+                }
+            }
+        }
+        boolean cruise = footing && nativeSpeed > 0.95 && flatRunRemaining > 1.75 && lookPoint != null
+                && !hasNearbyClosedDoor() && alignedForSprint(lookPoint)
+                && safeSprintAhead(lookPoint, Math.min(flatRunRemaining - 0.35, 2.0));
+        applySprintState(cruise);
+        double speed;
+        if (npc.isSprinting()) {
+            speed = 1.42;
+        } else if (nativeSpeed <= 0.98) {
+            speed = Math.min(nativeSpeed, (!footing || endDistance <= 0.55) ? 0.95 : nativeSpeed);
+        } else if (!footing || endDistance <= 0.55) {
+            speed = 1.12;
+        } else {
+            speed = Math.min(Math.max(nativeSpeed, 1.54), 1.58);
+        }
+        npc.getNavigation().setSpeedModifier(speed);
+    }
+
+    private void resetVoxelWaypoints() {
+        voxelWaypoints = List.of();
+        corridorWaypoints = List.of();
+        voxelWaypointIndex = 0;
+        voxelProgressIndex = -1;
+        voxelProgressDeadline = 0;
+        voxelBestDistance = Double.POSITIVE_INFINITY;
+        navCheckPos = null;
+        navCheckTick = 0;
+    }
+
+    private boolean startManualVoxelPath(BlockPos goal, double speed) {
+        VoxelWorldView view = voxelView();
+        SimPos simGoal = toSimPos(goal);
+        VoxelPathfinder.MultiGoalResult voxelPath = VoxelPathfinder.findPathToAny(
+                view, toSimPos(stanceFeetPos()), List.of(simGoal), simGoal, VoxelPathfinder.MAX_STEPS
+        );
+        return voxelPath.reachable() && startVoxelPath(view, voxelPath.waypoints(), speed);
+    }
+
+    private boolean startVoxelPath(VoxelWorldView view, List<SimPos> rawPath, double speed) {
+        if (rawPath.size() < 2) {
+            return false;
+        }
+        applySprintState(false);
+        npc.getNavigation().stop();
+        nativeSprintPath = null;
+        resetVoxelWaypoints();
+        corridorWaypoints = VoxelPathfinder.buildSprintCorridor(view, rawPath,
+                sp -> scaffolds.containsKey(toBlockPos(sp).below()), sp -> {
+                    Block block = level.getBlockState(toBlockPos(sp)).getBlock();
+                    return block instanceof DoorBlock || block instanceof FenceGateBlock;
+                });
+        voxelWaypoints = corridorWaypoints.stream().map(waypoint -> toBlockPos(waypoint.pos())).toList();
+        voxelSpeed = speed;
+        int initIdx = initialVoxelWaypointIndex(voxelWaypoints);
+        voxelWaypointIndex = initIdx;
+        voxelProgressIndex = initIdx;
+        voxelProgressDeadline = level.getGameTime() + 60;
         return dispatchNextVoxelSegment(speed);
+    }
+
+    private int initialVoxelWaypointIndex(List<BlockPos> waypoints) {
+        if (waypoints.size() < 2 || npc == null) {
+            return 0;
+        }
+        BlockPos w0 = waypoints.get(0);
+        BlockPos w1 = waypoints.get(1);
+        Vec3 p0 = BuildTerrain.standPoint(level, w0);
+        double offX = npc.getX() - p0.x;
+        double offZ = npc.getZ() - p0.z;
+        if (Math.abs(offX) <= 0.35 && Math.abs(offZ) <= 0.35 && Math.abs(npc.getY() - p0.y) <= 0.65) {
+            return 1;
+        }
+        int stepX = w1.getX() - w0.getX();
+        int stepZ = w1.getZ() - w0.getZ();
+        if (Math.abs(npc.getY() - p0.y) <= 0.65
+                && Math.abs(stepX) + Math.abs(stepZ) <= 2
+                && (stepX == 0 ? Math.abs(offX) <= 0.35 : offX * stepX >= 0)
+                && (stepZ == 0 ? Math.abs(offZ) <= 0.35 : offZ * stepZ >= 0)) {
+            return 1;
+        }
+        return 0;
+    }
+
+    private boolean moveAlongNativeOrVoxelPath(BlockPos goal, double speed) {
+        if (level.getGameTime() >= forceManualUntil) {
+            Path direct = npc.getNavigation().createPath(goal, 0);
+            if (direct != null && direct.canReach() && insideSite(direct) && startNativePath(direct, speed)) {
+                return true;
+            }
+        }
+        return startManualVoxelPath(goal, speed);
+    }
+
+    private boolean startNativePath(Path path, double speed) {
+        applySprintState(false);
+        if (!npc.getNavigation().moveTo(path, speed)) {
+            return false;
+        }
+        resetVoxelWaypoints();
+        nativeSprintPath = npc.getNavigation().getPath();
+        nativeSpeed = speed;
+        lastNativeMotionTick = Long.MIN_VALUE;
+        navCheckPos = npc.position();
+        navCheckTick = level.getGameTime() + 24;
+        updateNativeSprint();
+        return true;
+    }
+
+    private boolean canPassThroughVoxelWaypoint(int index) {
+        if (index >= corridorWaypoints.size() - 1) {
+            return false;
+        }
+        if (corridorWaypoints.get(index).sprintSafe()) {
+            return true;
+        }
+        return npc.isSprinting()
+                && voxelWaypoints.get(index).getY() == voxelWaypoints.get(index + 1).getY();
+    }
+
+    private double flatVoxelRunRemaining(int startIndex, Vec3 immediatePt) {
+        BlockPos base = voxelWaypoints.get(startIndex);
+        double total = immediatePt.subtract(npc.position()).horizontalDistance();
+        Vec3 prevPt = immediatePt;
+        for (int i = startIndex + 1; i < voxelWaypoints.size(); i++) {
+            BlockPos wp = voxelWaypoints.get(i);
+            if (wp.getY() != base.getY() || scaffolds.containsKey(wp.below())
+                    || isClosedDoorOrGate(wp) || isClosedDoorOrGate(wp.above())) {
+                break;
+            }
+            Vec3 nextPt = BuildTerrain.standPoint(level, wp);
+            if (Math.abs(nextPt.y - immediatePt.y) > 0.1) {
+                break;
+            }
+            total += nextPt.subtract(prevPt).horizontalDistance();
+            prevPt = nextPt;
+            if (total > 4.0) {
+                break;
+            }
+        }
+        return total;
     }
 
     private boolean advanceSegmentedNavigation(double speed) {
         if (voxelWaypoints.isEmpty()) {
             return false;
         }
+        long now = level.getGameTime();
+        lastVoxelMotionTick = now;
         BlockPos finalGoal = voxelWaypoints.get(voxelWaypoints.size() - 1);
-        if (npc.blockPosition().equals(finalGoal)) {
-            voxelWaypoints = List.of();
-            voxelWaypointIndex = 0;
+        if (reachedVoxelWaypoint(finalGoal)) {
+            applySprintState(false);
+            npc.getMoveControl().strafe(0, 0);
+            resetVoxelWaypoints();
             return false;
         }
-        if (!npc.getNavigation().isDone()) {
-            return true;
-        }
-        while (voxelWaypointIndex < voxelWaypoints.size() - 1
-                && npc.blockPosition().distManhattan(voxelWaypoints.get(voxelWaypointIndex)) <= 1) {
+        boolean advanced = false;
+        while (voxelWaypointIndex < voxelWaypoints.size()
+                && reachedVoxelWaypoint(voxelWaypoints.get(voxelWaypointIndex),
+                canPassThroughVoxelWaypoint(voxelWaypointIndex))) {
             voxelWaypointIndex++;
+            advanced = true;
+        }
+        if (voxelWaypointIndex >= voxelWaypoints.size()) {
+            resetVoxelWaypoints();
+            return false;
+        }
+        double distance = npc.position().distanceTo(BuildTerrain.standPoint(level, voxelWaypoints.get(voxelWaypointIndex)));
+        if (advanced || voxelWaypointIndex != voxelProgressIndex || distance + 0.18 < voxelBestDistance) {
+            voxelProgressIndex = voxelWaypointIndex;
+            voxelProgressDeadline = now + 60;
+            voxelBestDistance = distance;
+        } else if (now >= voxelProgressDeadline) {
+            applySprintState(false);
+            npc.getMoveControl().strafe(0, 0);
+            resetVoxelWaypoints();
+            if (now >= forceManualUntil) {
+                Path direct = npc.getNavigation().createPath(finalGoal, 0);
+                return direct != null && direct.canReach() && insideSite(direct) && startNativePath(direct, speed);
+            }
+            return false;
         }
         return dispatchNextVoxelSegment(speed);
     }
 
     private boolean dispatchNextVoxelSegment(double speed) {
         if (voxelWaypoints.isEmpty() || voxelWaypointIndex >= voxelWaypoints.size()) {
-            voxelWaypoints = List.of();
-            voxelWaypointIndex = 0;
+            applySprintState(false);
+            resetVoxelWaypoints();
             return false;
-        }
-        int lookAhead = Math.min(voxelWaypoints.size() - 1, voxelWaypointIndex + 10);
-        for (int idx = lookAhead; idx >= voxelWaypointIndex; idx--) {
-            BlockPos subGoal = voxelWaypoints.get(idx);
-            Path segment = npc.getNavigation().createPath(subGoal, 0);
-            if (segment != null && segment.canReach() && insideSite(segment) && npc.getNavigation().moveTo(segment, speed)) {
-                voxelWaypointIndex = idx;
-                return true;
-            }
         }
         BlockPos immediate = voxelWaypoints.get(voxelWaypointIndex);
         Vec3 pt = BuildTerrain.standPoint(level, immediate);
-        npc.getMoveControl().setWantedPosition(pt.x, pt.y, pt.z, speed);
-        voxelWaypointIndex++;
+        BlockState belowState = level.getBlockState(immediate.below());
+        boolean alignedStairTread = false;
+        if (belowState.getBlock() instanceof StairBlock
+                && belowState.hasProperty(BlockStateProperties.HALF)
+                && belowState.getValue(BlockStateProperties.HALF) == net.minecraft.world.level.block.state.properties.Half.BOTTOM
+                && belowState.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+            Direction stairDir = belowState.getValue(BlockStateProperties.HORIZONTAL_FACING);
+            BlockPos here = npc.blockPosition();
+            alignedStairTread = (immediate.getX() - here.getX()) == stairDir.getStepX()
+                    && (immediate.getZ() - here.getZ()) == stairDir.getStepZ();
+        }
+        double targetY = alignedStairTread ? Math.min(pt.y, npc.getY() + 0.5) : pt.y;
+        if (!npc.onGround()) {
+            applySprintState(false);
+            npc.getMoveControl().setWantedPosition(pt.x, targetY, pt.z, 0.35);
+            Vec3 dv = npc.getDeltaMovement();
+            double steerX = Mth.clamp((pt.x - npc.getX()) * 0.30, -0.08, 0.08);
+            double steerZ = Mth.clamp((pt.z - npc.getZ()) * 0.30, -0.08, 0.08);
+            npc.setDeltaMovement(steerX, dv.y, steerZ);
+            return true;
+        }
+        if (pt.y <= npc.getY() - 1.2) {
+            applySprintState(false);
+            BlockPos fromCell = voxelWaypointIndex > 0 ? voxelWaypoints.get(voxelWaypointIndex - 1) : stanceFeetPos();
+            int dropX = Integer.signum(immediate.getX() - fromCell.getX());
+            int dropZ = Integer.signum(immediate.getZ() - fromCell.getZ());
+            npc.getMoveControl().setWantedPosition(pt.x + 0.16 * dropX, targetY, pt.z + 0.16 * dropZ, Math.min(speed, 0.75));
+            double horizDist = Math.hypot(pt.x - npc.getX(), pt.z - npc.getZ());
+            Vec3 dv = npc.getDeltaMovement();
+            if (npc.onGround() && horizDist < 0.95 && Math.hypot(dv.x, dv.z) < 0.04) {
+                double ux = (dropX != 0 || dropZ != 0) ? dropX : (pt.x - npc.getX()) / Math.max(0.1, horizDist);
+                double uz = (dropX != 0 || dropZ != 0) ? dropZ : (pt.z - npc.getZ()) / Math.max(0.1, horizDist);
+                npc.push(0.07 * ux, 0.0, 0.07 * uz);
+                npc.hasImpulse = true;
+            }
+            return true;
+        }
+        double remaining = pt.subtract(npc.position()).horizontalDistance();
+        boolean flatImmediate = Math.abs(pt.y - npc.getY()) <= 0.1;
+        double flatRemaining = flatImmediate ? flatVoxelRunRemaining(voxelWaypointIndex, pt) : 0.0;
+        var waypoint = corridorWaypoints.get(voxelWaypointIndex);
+        boolean footing = sprintFooting();
+        boolean allowSprint = speed > 0.95 && footing && flatImmediate
+                && waypoint.sprintSafe()
+                && flatRemaining > 1.75
+                && alignedForSprint(pt)
+                && !hasNearbyClosedDoor()
+                && safeSprintAhead(pt, Math.min(flatRemaining - 0.35, 2.0));
+        applySprintState(allowSprint);
+        double moveSpeed;
+        if (npc.isSprinting()) {
+            moveSpeed = 1.42;
+        } else if (speed <= 0.98) {
+            moveSpeed = Math.min(speed, remaining <= 0.60 ? 0.92 : speed);
+        } else if (remaining <= 0.60) {
+            moveSpeed = 1.12;
+        } else {
+            moveSpeed = footing ? Math.min(speed, 1.54) : Math.min(speed, 1.15);
+        }
+        npc.getMoveControl().setWantedPosition(pt.x, targetY, pt.z, moveSpeed);
         return true;
     }
 
-    private VoxelWorldView voxelView() {
-        return new VoxelWorldView() {
-            @Override
-            public boolean inBounds(SimPos pos) {
-                BlockPos bp = toBlockPos(pos);
-                return level.isInWorldBounds(bp) && level.hasChunkAt(bp);
-            }
+    VoxelWorldView voxelView() {
+        return new LiveVoxelView();
+    }
 
-            @Override
-            public boolean canTravelAt(SimPos pos) {
-                BlockPos bp = toBlockPos(pos);
-                return FakePlayersWorker.this.canTravelAt(bp) && level.isInWorldBounds(bp) && level.hasChunkAt(bp);
-            }
+    void bumpWorldMutationEpoch() {
+        worldMutationEpoch++;
+        cachedField = null;
+    }
 
-            @Override
-            public boolean canBuildAt(SimPos pos) {
-                return site.canWorkAt(level, toBlockPos(pos));
-            }
+    private VoxelPathfinder.LocalDistanceField localDistanceField(LiveVoxelView view, BlockPos origin) {
+        if (cachedField == null || cachedFieldEpoch != worldMutationEpoch || !origin.equals(cachedFieldOrigin)
+                || !view.playerBoxes.equals(cachedFieldPlayerBoxes)) {
+            cachedField = VoxelPathfinder.computeLocalDistanceField(view, toSimPos(origin), 24);
+            cachedFieldEpoch = worldMutationEpoch;
+            cachedFieldOrigin = origin.immutable();
+            cachedFieldPlayerBoxes = view.playerBoxes;
+        }
+        return cachedField;
+    }
 
-            @Override
-            public SimBlockState getBlock(SimPos pos) {
-                BlockPos bp = toBlockPos(pos);
-                if (!level.isInWorldBounds(bp) || !level.hasChunkAt(bp)) {
-                    return SimBlockState.AIR;
+    private static Vec3 standPoint(VoxelWorldView view, BlockPos feet) {
+        return new Vec3(feet.getX() + 0.5, view.standY(toSimPos(feet)), feet.getZ() + 0.5);
+    }
+
+    private final class LiveVoxelView implements VoxelWorldView {
+        private final List<AABB> playerBoxes;
+        private final BlockPos workerFeet = npc == null ? null : npc.blockPosition();
+        private final Map<Long, SimBlockState> stateCache = new HashMap<>();
+        private final Map<BlockState, SimBlockState> convertedStates = new HashMap<>();
+        private final Map<Long, Boolean> standCache = new HashMap<>();
+        private final Map<Long, Double> standYCache = new HashMap<>();
+
+        private LiveVoxelView() {
+            var area = site.area();
+            AABB surroundings = new AABB(area.min(), area.max().offset(1, 1, 1)).inflate(16);
+            playerBoxes = level.getEntitiesOfClass(Player.class, surroundings,
+                    player -> player.isAlive() && !player.isSpectator() && !isActor(player))
+                    .stream().map(Player::getBoundingBox).toList();
+        }
+
+        @Override
+        public boolean inBounds(SimPos pos) {
+            BlockPos bp = toBlockPos(pos);
+            return level.isInWorldBounds(bp) && level.hasChunkAt(bp);
+        }
+
+        @Override
+        public boolean canTravelAt(SimPos pos) {
+            BlockPos bp = toBlockPos(pos);
+            return FakePlayersWorker.this.canTravelAt(bp) && level.isInWorldBounds(bp) && level.hasChunkAt(bp);
+        }
+
+        @Override
+        public boolean canBuildAt(SimPos pos) {
+            return site.canWorkAt(level, toBlockPos(pos));
+        }
+
+        @Override
+        public SimBlockState getBlock(SimPos pos) {
+            return stateCache.computeIfAbsent(pos.asLong(), key -> inBounds(pos)
+                    ? convertedStates.computeIfAbsent(level.getBlockState(toBlockPos(pos)), FakePlayersWorker::toSimBlockState)
+                    : SimBlockState.AIR);
+        }
+
+        @Override
+        public boolean isProtectedFacility(SimPos pos) {
+            BlockPos bp = toBlockPos(pos);
+            return site.worksite().protectedAt(bp)
+                    || (level.isInWorldBounds(bp) && level.hasChunkAt(bp)
+                    && (Clearance.managed(level.getBlockState(bp)) || level.getBlockEntity(bp) != null));
+        }
+
+        @Override
+        public boolean canStand(SimPos feet) {
+            return standCache.computeIfAbsent(feet.asLong(), key -> canStandUncached(feet));
+        }
+
+        private boolean canStandUncached(SimPos feet) {
+            BlockPos bp = toBlockPos(feet);
+            if (!canTravelAt(feet) || !canTravelAt(feet.above()) || !BuildTerrain.canStand(level, bp)) {
+                return false;
+            }
+            if (!bp.equals(workerFeet) && !playerBoxes.isEmpty()) {
+                AABB cellBox = new AABB(bp).expandTowards(0, 1, 0);
+                for (AABB player : playerBoxes) {
+                    if (player.intersects(cellBox)) {
+                        return false;
+                    }
                 }
-                return toSimBlockState(level.getBlockState(bp));
             }
+            return true;
+        }
 
-            @Override
-            public boolean isProtectedFacility(SimPos pos) {
-                BlockPos bp = toBlockPos(pos);
-                return site.worksite().protectedAt(bp)
-                        || (level.isInWorldBounds(bp) && level.hasChunkAt(bp)
-                        && (Clearance.managed(level.getBlockState(bp)) || level.getBlockEntity(bp) != null));
-            }
-
-            @Override
-            public boolean canStand(SimPos feet) {
-                BlockPos bp = toBlockPos(feet);
-                return canTravelAt(feet) && canTravelAt(feet.above()) && BuildTerrain.canStand(level, bp);
-            }
-
-            @Override
-            public double standY(SimPos feet) {
-                return BuildTerrain.standPoint(level, toBlockPos(feet)).y;
-            }
-        };
+        @Override
+        public double standY(SimPos feet) {
+            return standYCache.computeIfAbsent(feet.asLong(), key -> BuildTerrain.standPoint(level, toBlockPos(feet)).y);
+        }
     }
 
     static SimBlockState toSimBlockState(BlockState state) {
@@ -2069,6 +3775,25 @@ final class FakePlayersWorker implements ConstructionWorker {
         }
         if (state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
             props.put("facing", state.getValue(BlockStateProperties.HORIZONTAL_FACING).getSerializedName());
+        } else if (state.hasProperty(BlockStateProperties.FACING)) {
+            props.put("facing", state.getValue(BlockStateProperties.FACING).getSerializedName());
+        }
+        if (state.hasProperty(BlockStateProperties.AXIS)) {
+            props.put("axis", state.getValue(BlockStateProperties.AXIS).getSerializedName());
+        } else if (state.hasProperty(BlockStateProperties.HORIZONTAL_AXIS)) {
+            props.put("axis", state.getValue(BlockStateProperties.HORIZONTAL_AXIS).getSerializedName());
+        }
+        if (state.hasProperty(BlockStateProperties.DOOR_HINGE)) {
+            props.put("hinge", state.getValue(BlockStateProperties.DOOR_HINGE).getSerializedName());
+        }
+        if (state.hasProperty(BlockStateProperties.ATTACH_FACE)) {
+            props.put("face", state.getValue(BlockStateProperties.ATTACH_FACE).getSerializedName());
+        }
+        if (state.hasProperty(BlockStateProperties.LAYERS)) {
+            props.put("layers", Integer.toString(state.getValue(BlockStateProperties.LAYERS)));
+        }
+        if (state.hasProperty(BlockStateProperties.WATERLOGGED)) {
+            props.put("waterlogged", Boolean.toString(state.getValue(BlockStateProperties.WATERLOGGED)));
         }
         if (state.hasProperty(BlockStateProperties.OPEN)) {
             props.put("open", Boolean.toString(state.getValue(BlockStateProperties.OPEN)));
@@ -2096,12 +3821,12 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private List<BlockPos> stances(BlockPos target, Vec3 current) {
-        return stances(target, current, 1);
+        return stances(target, current, 3);
     }
 
     private List<BlockPos> stances(BlockPos target, Vec3 current, int above) {
         List<BlockPos> candidates = new ArrayList<>();
-        int minY = Math.max(level.getMinBuildHeight(), target.getY() - 4);
+        int minY = Math.max(level.getMinBuildHeight(), target.getY() - 6);
         int maxY = Math.min(level.getMaxBuildHeight() - 2, target.getY() + above);
         BlockPos min = new BlockPos(target.getX() - STANCE_RADIUS, minY, target.getZ() - STANCE_RADIUS);
         BlockPos max = new BlockPos(target.getX() + STANCE_RADIUS, maxY, target.getZ() + STANCE_RADIUS);
@@ -2115,68 +3840,158 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private boolean insideSite(Path path) {
+        BlockPos prev = null;
         for (int i = 0; i < path.getNodeCount(); i++) {
-            if (!canTravelAt(path.getNode(i).asBlockPos())) {
+            BlockPos node = path.getNode(i).asBlockPos();
+            if (!canTravelAt(node) || !canTravelAt(node.above())) {
                 return false;
             }
+            if (prev != null && prev.getY() - node.getY() >= 2) {
+                return false;
+            }
+            if (prev != null && prev.getX() != node.getX() && prev.getZ() != node.getZ()) {
+                int topY = Math.max(prev.getY(), node.getY());
+                BlockPos c1 = new BlockPos(prev.getX(), topY, node.getZ());
+                BlockPos c2 = new BlockPos(node.getX(), topY, prev.getZ());
+                if (prev.getY() != node.getY() || !freeCornerColumn(c1) || !freeCornerColumn(c2)) {
+                    return false;
+                }
+            }
+            prev = node;
         }
         return true;
     }
 
+    private boolean freeCornerColumn(BlockPos feet) {
+        return canTravelAt(feet) && canTravelAt(feet.above()) && level.hasChunkAt(feet)
+                && level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
+                && level.getBlockState(feet.above()).getCollisionShape(level, feet.above()).isEmpty();
+    }
+
     private Aim chooseAim(WorkStep step, ItemStack stack, Vec3 feet) {
-        actor.setPos(feet.x, feet.y, feet.z);
-        actor.setOnGround(npc.onGround());
-        Vec3 eye = actor.getEyePosition();
-        if (step.remove()) {
-            return step.clearance() && step.pos().equals(BlockPos.containing(feet).below())
-                    ? null : breakAim(step.pos(), eye);
+        return chooseAim(step, stack, feet, null);
+    }
+
+    private Aim chooseAim(WorkStep step, ItemStack stack, Vec3 feet, BlockPos hypotheticalScaffoldBase) {
+        Aim aim = geometricAim(step, stack, feet);
+        if (aim == null || step.remove() || step.pos().equals(jumpBlock)) {
+            return aim;
         }
-        BuildPlan.Target target = step.target();
-        for (Direction face : FACES) {
-            BlockPos clicked = target.world().relative(face.getOpposite());
-            if (target.light() && !clicked.equals(target.attachment())) {
-                continue;
+        return wouldTrapAtStance(voxelView(), step, feet, hypotheticalScaffoldBase) ? null : aim;
+    }
+
+    private boolean wouldTrapAtStance(VoxelWorldView view, WorkStep step, Vec3 feet, BlockPos hypotheticalScaffoldBase) {
+        if (step.remove() || step.pos().equals(jumpBlock)) {
+            return false;
+        }
+        SimPos stance = toSimPos(BlockPos.containing(feet.x, feet.y + 0.05, feet.z));
+        SimPos target = toSimPos(step.pos());
+        SimBlockState desired = toSimBlockState(step.target().state());
+        Predicate<SimPos> activeOrHypotheticalScaffold = sp -> stillScaffold(toBlockPos(sp))
+                || (hypotheticalScaffoldBase != null
+                && sp.x() == hypotheticalScaffoldBase.getX() && sp.z() == hypotheticalScaffoldBase.getZ()
+                && sp.y() >= hypotheticalScaffoldBase.getY() && sp.y() < stance.y());
+        return VoxelReach.wouldEntombStance(view, stance, target, desired)
+                || SimConstructionSafety.wouldTrapWorkerInChamber(view, toSimPos(site.spawn()),
+                site.area().max().getY(), activeOrHypotheticalScaffold, stance, target, desired, maxSafeDrop());
+    }
+
+    private Aim geometricAim(WorkStep step, ItemStack stack, Vec3 feet) {
+        try {
+            actor.setPos(feet.x, feet.y, feet.z);
+            actor.setOnGround(npc.onGround());
+            actor.setShiftKeyDown(false);
+            Vec3 eye = actor.getEyePosition();
+            if (step.remove()) {
+                return step.clearance() && step.pos().equals(BlockPos.containing(feet).below())
+                        ? null : breakAim(step.pos(), eye);
             }
-            BlockState support = level.getBlockState(clicked);
-            if (!level.hasChunkAt(clicked) || Clearance.managed(support) || !support.getFluidState().isEmpty()
-                    || support.isAir() || !anchors.contains(support.getBlock())
-                    && support.getCollisionShape(level, clicked).isEmpty()) {
-                continue;
-            }
-            double[] heights = face.getAxis().isHorizontal() ? new double[]{0, -0.25, 0.25} : new double[]{0};
-            for (double height : heights) {
-                Vec3 facePoint = Vec3.atCenterOf(clicked)
-                        .add(face.getStepX() * 0.499, face.getStepY() * 0.499 + height, face.getStepZ() * 0.499);
-                if (eye.distanceToSqr(facePoint) > REACH * REACH) {
+            BuildPlan.Target target = step.target();
+            for (Direction face : FACES) {
+                BlockPos clicked = target.world().relative(face.getOpposite());
+                if (target.light() && !clicked.equals(target.attachment())) {
                     continue;
                 }
-                BlockHitResult hit = level.clip(new ClipContext(eye, facePoint, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, actor));
-                if (hit.getType() != HitResult.Type.BLOCK || !hit.getBlockPos().equals(clicked) || hit.getDirection() != face) {
+                BlockState support = level.getBlockState(clicked);
+                if (!level.hasChunkAt(clicked) || Clearance.managed(support) || !support.getFluidState().isEmpty()
+                        || support.isAir() || !anchors.contains(support.getBlock())
+                        && support.getCollisionShape(level, clicked).isEmpty()) {
                     continue;
                 }
-                Aim aim = face(hit, eye);
-                if (target.state().getBlock() instanceof net.minecraft.world.level.block.StairBlock) {
-                    float facing = target.state().getValue(BlockStateProperties.HORIZONTAL_FACING).toYRot();
-                    float angle = Mth.wrapDegrees(aim.yaw() - facing);
-                    // A player can click a block off the center of the crosshair while keeping the desired
-                    // cardinal heading. Keep the hit ray and reach checks, and only turn within this field.
-                    if (Math.abs(angle) < 72) {
-                        float yaw = facing + Mth.clamp(angle, -43, 43);
-                        actor.setYRot(yaw);
-                        aim = new Aim(hit, yaw, aim.pitch(), aim.distance());
+                boolean sneak = shouldSneakAgainst(support, target.replica());
+                double[][] faceOffsets;
+                if (face.getAxis().isHorizontal()) {
+                    faceOffsets = new double[][]{{0, 0, 0}, {0, -0.25, 0}, {0, 0.25, 0}};
+                } else if (face == Direction.UP && target.state().getBlock() instanceof DoorBlock) {
+                    faceOffsets = new double[][]{
+                            {0, 0, 0}, {-0.25, 0, 0}, {0.25, 0, 0}, {0, 0, -0.25}, {0, 0, 0.25}
+                    };
+                } else {
+                    faceOffsets = new double[][]{{0, 0, 0}};
+                }
+                BlockState desired = target.replica() ? ProjectBlocks.primaryState(target.state()) : target.state();
+                boolean replaceableDirtTarget = target.state().is(Blocks.DIRT)
+                        && !level.getBlockState(target.world()).isAir()
+                        && replaceableScaffoldCellState(level.getBlockState(target.world()));
+                for (double[] off : faceOffsets) {
+                    Vec3 facePoint = Vec3.atCenterOf(clicked)
+                            .add(face.getStepX() * 0.499 + off[0],
+                                    face.getStepY() * 0.499 + off[1],
+                                    face.getStepZ() * 0.499 + off[2]);
+                    if (eye.distanceToSqr(facePoint) > REACH * REACH) {
+                        continue;
+                    }
+                    if (!replaceableDirtTarget && !BlockPos.containing(eye).equals(clicked)) {
+                        double facingDot = (eye.x - facePoint.x) * face.getStepX()
+                                + (eye.y - facePoint.y) * face.getStepY()
+                                + (eye.z - facePoint.z) * face.getStepZ();
+                        if (facingDot < -0.06) {
+                            continue;
+                        }
+                    }
+                    actor.setShiftKeyDown(false);
+                    BlockHitResult hit = level.clip(new ClipContext(eye, facePoint, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, actor));
+                    boolean hitReplaceableScaffoldTarget = replaceableDirtTarget
+                            && hit.getBlockPos().equals(target.world());
+                    if (hit.getType() != HitResult.Type.BLOCK
+                            || (!hitReplaceableScaffoldTarget && (!hit.getBlockPos().equals(clicked) || hit.getDirection() != face))) {
+                        continue;
+                    }
+                    Aim baseAim = face(hit, eye);
+                    List<Aim> candidateAims = new ArrayList<>(5);
+                    candidateAims.add(baseAim);
+                    if (target.state().hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                        for (Direction cardinal : Direction.Plane.HORIZONTAL) {
+                            float cardinalYaw = cardinal.toYRot();
+                            float angle = Mth.wrapDegrees(baseAim.yaw() - cardinalYaw);
+                            // A player can click a block off the center of the crosshair while keeping a cardinal
+                            // heading within field-of-view; validate against actual Block.getStateForPlacement.
+                            if (Math.abs(angle) < 72.0f) {
+                                float clampedYaw = cardinalYaw + Mth.clamp(angle, -43.0f, 43.0f);
+                                candidateAims.add(new Aim(hit, clampedYaw, baseAim.pitch(), baseAim.distance()));
+                            }
+                        }
+                    }
+                    for (Aim aim : candidateAims) {
+                        actor.setYRot(aim.yaw());
+                        actor.setYHeadRot(aim.yaw());
+                        actor.setYBodyRot(aim.yaw());
+                        actor.setXRot(aim.pitch());
+                        actor.setShiftKeyDown(sneak);
+                        BlockPlaceContext context = new BlockPlaceContext(actor, InteractionHand.MAIN_HAND, stack, hit);
+                        BlockState placed = desired.getBlock().getStateForPlacement(context);
+                        if (context.canPlace() && context.getClickedPos().equals(target.world())
+                                && placed != null && (target.replica() || target.matches(placed))
+                                && desired.canSurvive(level, target.world())) {
+                            return aim;
+                        }
                     }
                 }
-                BlockPlaceContext context = new BlockPlaceContext(actor, InteractionHand.MAIN_HAND, stack, hit);
-                BlockState desired = target.replica() ? ProjectBlocks.primaryState(target.state()) : target.state();
-                BlockState placed = desired.getBlock().getStateForPlacement(context);
-                if (context.canPlace() && context.getClickedPos().equals(target.world())
-                        && placed != null && (target.replica() || target.matches(placed))
-                        && desired.canSurvive(level, target.world())) {
-                    return aim;
-                }
             }
+            return null;
+        } finally {
+            restoreActorState();
         }
-        return null;
     }
 
     private Aim face(BlockHitResult hit, Vec3 eye) {
@@ -2184,6 +3999,8 @@ final class FakePlayersWorker implements ConstructionWorker {
         float yaw = (float) Math.toDegrees(Math.atan2(delta.z, delta.x)) - 90;
         float pitch = (float) -Math.toDegrees(Math.atan2(delta.y, delta.horizontalDistance()));
         actor.setYRot(yaw);
+        actor.setYHeadRot(yaw);
+        actor.setYBodyRot(yaw);
         actor.setXRot(pitch);
         return new Aim(hit, yaw, pitch, delta.length());
     }
@@ -2197,24 +4014,99 @@ final class FakePlayersWorker implements ConstructionWorker {
                 return face(hit, eye);
             }
         }
+        BlockState state = level.getBlockState(pos);
+        var shape = state.getShape(level, pos, CollisionContext.of(actor));
+        AABB box = shape.isEmpty() ? new AABB(0, 0, 0, 1, 1, 1) : shape.bounds();
+        double cx = pos.getX() + 0.5 * (box.minX + box.maxX);
+        double cy = pos.getY() + 0.5 * (box.minY + box.maxY);
+        double cz = pos.getZ() + 0.5 * (box.minZ + box.maxZ);
+        double halfX = (box.maxX - box.minX) * 0.42;
+        double halfY = (box.maxY - box.minY) * 0.42;
+        double halfZ = (box.maxZ - box.minZ) * 0.42;
+        for (Direction dir : FACES) {
+            BlockPos adj = pos.relative(dir);
+            if (!level.hasChunkAt(adj) || !level.getBlockState(adj).getCollisionShape(level, adj).isEmpty()) {
+                continue;
+            }
+            double fx = dir.getStepX() < 0 ? pos.getX() + box.minX + 0.02
+                    : dir.getStepX() > 0 ? pos.getX() + box.maxX - 0.02 : cx;
+            double fy = dir.getStepY() < 0 ? pos.getY() + box.minY + 0.02
+                    : dir.getStepY() > 0 ? pos.getY() + box.maxY - 0.02 : cy;
+            double fz = dir.getStepZ() < 0 ? pos.getZ() + box.minZ + 0.02
+                    : dir.getStepZ() > 0 ? pos.getZ() + box.maxZ - 0.02 : cz;
+            Vec3[] endpoints = dir.getStepY() == 0
+                    ? new Vec3[]{
+                            new Vec3(fx, fy, fz),
+                            new Vec3(fx, fy + halfY, fz),
+                            new Vec3(fx, fy - halfY, fz),
+                            new Vec3(fx + (dir.getStepX() == 0 ? halfX : 0.0), fy, fz + (dir.getStepZ() == 0 ? halfZ : 0.0)),
+                            new Vec3(fx - (dir.getStepX() == 0 ? halfX : 0.0), fy, fz - (dir.getStepZ() == 0 ? halfZ : 0.0))
+                    }
+                    : new Vec3[]{
+                            new Vec3(fx, fy, fz),
+                            new Vec3(fx + halfX, fy, fz),
+                            new Vec3(fx - halfX, fy, fz),
+                            new Vec3(fx, fy, fz + halfZ),
+                            new Vec3(fx, fy, fz - halfZ)
+                    };
+            for (Vec3 endpoint : endpoints) {
+                if (eye.distanceToSqr(endpoint) > (REACH + 0.5) * (REACH + 0.5)) {
+                    continue;
+                }
+                BlockHitResult hit = level.clip(new ClipContext(eye, endpoint, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, actor));
+                if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(pos)
+                        && eye.distanceToSqr(hit.getLocation()) <= REACH * REACH) {
+                    return face(hit, eye);
+                }
+            }
+        }
         return null;
     }
 
     private void lookAndSwing(Aim aim) {
+        npc.setSprinting(false);
+        stopNavigation();
+        if (npc.onGround()) {
+            npc.setDeltaMovement(0, npc.getDeltaMovement().y, 0);
+        }
         npc.setYRot(aim.yaw());
         npc.setYHeadRot(aim.yaw());
         npc.setYBodyRot(aim.yaw());
         npc.setXRot(aim.pitch());
         npc.swing(InteractionHand.MAIN_HAND);
+        if (actor != null) {
+            actor.setPos(npc.getX(), npc.getY(), npc.getZ());
+            actor.setOnGround(npc.onGround());
+            actor.setShiftKeyDown(false);
+            actor.setYRot(aim.yaw());
+            actor.setYHeadRot(aim.yaw());
+            actor.setYBodyRot(aim.yaw());
+            actor.setXRot(aim.pitch());
+        }
     }
 
     static Item toolFor(BlockState state) {
+        if (state.is(BlockTags.MINEABLE_WITH_SHOVEL)) {
+            return Items.IRON_SHOVEL;
+        }
         return state.is(BlockTags.MINEABLE_WITH_AXE) ? Items.IRON_AXE : Items.IRON_PICKAXE;
+    }
+
+    private int optionalToolSlot(BlockState state) {
+        if (state.is(BlockTags.MINEABLE_WITH_SHOVEL)) {
+            for (Item shovel : List.of(Items.DIAMOND_SHOVEL, Items.IRON_SHOVEL, Items.STONE_SHOVEL, Items.WOODEN_SHOVEL)) {
+                int slot = supplySlot(shovel);
+                if (slot >= 0) {
+                    return slot;
+                }
+            }
+        }
+        return -1;
     }
 
     private Result mine(WorkStep step, int slot, Aim aim) {
         BlockPos pos = step.pos();
-        if (!level.mayInteract(actor, pos) || level.getBlockState(pos) != step.before()) {
+        if (!level.mayInteract(actor, pos) || !ConstructionService.matches(level.getBlockState(pos), step.before())) {
             return failure("interaction_forbidden");
         }
         SimpleContainer inventory = npc.getInventory();
@@ -2226,7 +4118,7 @@ final class FakePlayersWorker implements ConstructionWorker {
                 return failure("incompatible_tool");
             }
             float progress = step.before().getDestroyProgress(actor, level, pos);
-            if (!(progress > 0) || progress * MOVE_LIMIT_TICKS < 1) {
+            if (!(progress > 0) || progress * MINING_LIMIT_TICKS < 1) {
                 return failure("cannot_mine_with_tool");
             }
             long now = level.getGameTime();
@@ -2246,7 +4138,8 @@ final class FakePlayersWorker implements ConstructionWorker {
             int maxDamage = stack.getMaxDamage();
             String tool = ForgeRegistries.ITEMS.getKey(stack.getItem()).toString();
             RemovalEvidence attempt = RemovalEvidence.begin(actor, step);
-            boolean destroyed;
+            BlockState original = level.getBlockState(pos);
+            boolean destroyed = false;
             long breakStarted = BuildPerformance.clock();
             try {
                 var click = ForgeHooks.onLeftClickBlock(actor, pos, aim.hit().getDirection(),
@@ -2254,6 +4147,9 @@ final class FakePlayersWorker implements ConstructionWorker {
                 destroyed = !click.isCanceled() && click.getResult() != Event.Result.DENY
                         && click.getUseItem() != Event.Result.DENY && actor.gameMode.destroyBlock(pos);
             } finally {
+                if (destroyed || level.getBlockState(pos) != original) {
+                    bumpWorldMutationEpoch();
+                }
                 performance.span(BuildPerformance.Span.BREAK, breakStarted);
                 RemovalEvidence.end();
                 if (slot >= 0) {
@@ -2275,7 +4171,7 @@ final class FakePlayersWorker implements ConstructionWorker {
             evidence.addProperty("face", aim.hit().getDirection().getName());
             int recovered = 0;
             for (ItemEntity drop : attempt.drops) {
-                if (drop.isAlive() && site.area().contains(drop.blockPosition())) {
+                if (drop.isAlive() && (site.area().contains(drop.blockPosition()) || canTravelAt(drop.blockPosition()))) {
                     ItemStack stackOnGround = drop.getItem();
                     int beforePickup = stackOnGround.getCount();
                     ItemStack extra = inventory.addItem(stackOnGround);
@@ -2306,8 +4202,10 @@ final class FakePlayersWorker implements ConstructionWorker {
             return placePotted(target, slot, aim);
         }
         BlockPos clicked = aim.hit().getBlockPos();
+        BlockState existingAtTarget = level.getBlockState(target.world());
+        boolean allowScaffoldCoverReplace = target.state().is(Blocks.DIRT) && replaceableScaffoldCellState(existingAtTarget);
         if (!level.mayInteract(actor, clicked) || !level.mayInteract(actor, target.world())
-                || !level.getBlockState(target.world()).isAir()
+                || (!existingAtTarget.isAir() && !allowScaffoldCoverReplace)
                 || target.paired() && (!site.canWorkAt(level, target.world().above())
                 || !level.mayInteract(actor, target.world().above()) || !level.getBlockState(target.world().above()).isAir())) {
             return failure("interaction_forbidden");
@@ -2323,12 +4221,20 @@ final class FakePlayersWorker implements ConstructionWorker {
         boolean secondaryUse = shouldSneakAgainst(level.getBlockState(clicked), target.replica());
         actor.setItemInHand(InteractionHand.MAIN_HAND, stack);
         actor.setShiftKeyDown(secondaryUse);
+        if (!matchesPlacementPrediction(target, stack, aim.hit())) {
+            actor.setShiftKeyDown(false);
+            actor.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            return failure("placement_rejected");
+        }
         PlacementEvidence attempt = PlacementEvidence.begin(actor, target);
         InteractionResult result;
         long placementStarted = BuildPerformance.clock();
         try {
             result = actor.gameMode.useItemOn(actor, level, stack, InteractionHand.MAIN_HAND, aim.hit());
         } finally {
+            if (level.getBlockState(target.world()) != existingAtTarget) {
+                bumpWorldMutationEpoch();
+            }
             performance.span(BuildPerformance.Span.PLACE, placementStarted);
             PlacementEvidence.end();
             if (target.replica()) {
@@ -2344,8 +4250,9 @@ final class FakePlayersWorker implements ConstructionWorker {
         }
         BlockState nativeState = level.getBlockState(target.world());
         BlockState replica = ProjectBlocks.restoreSourceBlock(nativeState, target);
-        if (!attempt.rejected && result.consumesAction() && replica != nativeState) {
-            level.setBlock(target.world(), replica, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+        if (!attempt.rejected && result.consumesAction() && replica != nativeState
+                && level.setBlock(target.world(), replica, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE)) {
+            bumpWorldMutationEpoch();
         }
         int after = count(target.item());
         JsonObject evidence = new JsonObject();
@@ -2371,6 +4278,32 @@ final class FakePlayersWorker implements ConstructionWorker {
         return new Result(reason == null ? "placed" : "failed", reason, evidence);
     }
 
+    private boolean matchesPlacementPrediction(BuildPlan.Target target, ItemStack stack, BlockHitResult hit) {
+        BlockPlaceContext context = new BlockPlaceContext(actor, InteractionHand.MAIN_HAND, stack, hit);
+        if (!context.canPlace() || !context.getClickedPos().equals(target.world())) {
+            return false;
+        }
+        BlockState predicted = target.state().getBlock().getStateForPlacement(context);
+        if (predicted == null) {
+            return false;
+        }
+        // Replica BlockItems apply BlockStateTag after getStateForPlacement.
+        var properties = stack.getTagElement("BlockStateTag");
+        if (target.replica() && properties != null) {
+            for (var property : predicted.getProperties()) {
+                if (properties.contains(property.getName())) {
+                    predicted = applyPlacementProperty(predicted, property, properties.getString(property.getName()));
+                }
+            }
+        }
+        return ProjectBlocks.nativePlacement(predicted, target);
+    }
+
+    private static <T extends Comparable<T>> BlockState applyPlacementProperty(BlockState state, Property<T> property,
+                                                                                String value) {
+        return property.getValue(value).map(parsed -> state.setValue(property, parsed)).orElse(state);
+    }
+
     private Result placePotted(BuildPlan.Target target, int slot, Aim aim) {
         int plant = supplySlot(target.potPlant());
         if (plant < 0) {
@@ -2387,17 +4320,28 @@ final class FakePlayersWorker implements ConstructionWorker {
         }
         lookAndSwing(fill);
         var inventory = npc.getInventory();
+        int plantBefore = count(target.potPlant());
         ItemStack stack = inventory.getItem(plant);
         actor.setItemInHand(InteractionHand.MAIN_HAND, stack);
         InteractionResult result;
         try {
             result = actor.gameMode.useItemOn(actor, level, stack, InteractionHand.MAIN_HAND, fill.hit());
         } finally {
+            if (!level.getBlockState(target.world()).is(Blocks.FLOWER_POT)) {
+                bumpWorldMutationEpoch();
+            }
             inventory.setItem(plant, actor.getMainHandItem());
             actor.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
         }
+        int plantAfter = count(target.potPlant());
+        BlockState worldAfter = level.getBlockState(target.world());
         first.evidence().addProperty("potted_item", Warehouse.id(target.potPlant()));
-        return result.consumesAction() && target.matches(level.getBlockState(target.world()))
+        first.evidence().addProperty("potted_interaction", result.name());
+        first.evidence().addProperty("potted_inventory_before", plantBefore);
+        first.evidence().addProperty("potted_inventory_after", plantAfter);
+        first.evidence().addProperty("potted_inventory_delta", plantAfter - plantBefore);
+        first.evidence().add("potted_world_state", Wire.state(worldAfter));
+        return result.consumesAction() && target.matches(worldAfter)
                 ? first : new Result("failed", "placement_rejected", first.evidence());
     }
 
@@ -2422,6 +4366,7 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     private Result deferred(String reason) {
         JsonObject evidence = routeEvidence(actionTarget);
+        clearScaffoldFetchState();
         haltAction();
         return new Result("deferred", reason, evidence);
     }
@@ -2447,12 +4392,15 @@ final class FakePlayersWorker implements ConstructionWorker {
 
     private void stopNavigation() {
         if (npc != null) {
+            npc.setSprinting(false);
             npc.getNavigation().stop();
             npc.getMoveControl().strafe(0, 0);
         }
         destination = null;
-        voxelWaypoints = List.of();
-        voxelWaypointIndex = 0;
+        centeringGoal = null;
+        centeringDeadline = 0;
+        nativeSprintPath = null;
+        resetVoxelWaypoints();
     }
 
     private void stopMining() {
@@ -2463,31 +4411,40 @@ final class FakePlayersWorker implements ConstructionWorker {
     }
 
     private void haltAction() {
+        if (npc != null) {
+            npc.setSprinting(false);
+        }
         stopMining();
         stopNavigation();
         triedStances.clear();
         deadline = 0;
         scaffoldRoute = null;
+        scaffoldCleanupAccess = null;
         jumpBlock = null;
         obstruction = null;
     }
 
     @Override
     public void halt() {
+        bumpWorldMutationEpoch();
         resetFabrication();
+        clearScaffoldFetchState();
         descent = null;
         triedDescents.clear();
         dirtTarget = null;
         unreachableSoil.clear();
         surveyDestination = null;
-        stockTarget = null;
-        skippedStock.clear();
         actionTarget = null;
         scaffoldCleanupAccess = null;
         cleanupAccessBase = null;
         priorityScaffoldTarget = null;
         recoveringScaffold = false;
+        cleaningScaffolds = false;
+        upcomingTargets = List.of();
+        lastNativeMotionTick = Long.MIN_VALUE;
+        lastVoxelMotionTick = Long.MIN_VALUE;
         if (npc != null) {
+            npc.setSprinting(false);
             npc.setDisplayItem(ItemStack.EMPTY);
 
         }

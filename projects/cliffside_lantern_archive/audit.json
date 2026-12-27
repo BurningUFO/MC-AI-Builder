@@ -1,0 +1,453 @@
+{
+  "building_name": "栖霞山馆 · Cliffside Lantern Archive",
+  "bounds": {
+    "min": [
+      -9,
+      0,
+      -9
+    ],
+    "max": [
+      12,
+      17,
+      6
+    ]
+  },
+  "flat_ground_y": -1,
+  "total_blocks": 1581,
+  "passed": true,
+  "spatial_lint": {
+    "passed": true,
+    "elapsed_ms": 4.134,
+    "error_count": 0,
+    "warning_count": 0,
+    "defect_counts_by_code": {},
+    "top_actionable_defects": []
+  },
+  "circulation": {
+    "exterior_ground_count": 80,
+    "doorway_thresholds": [
+      [
+        5,
+        2,
+        -4
+      ],
+      [
+        6,
+        2,
+        -4
+      ]
+    ],
+    "fence_gate_thresholds": [],
+    "walkable_building_stances": 179,
+    "reachable_building_stances": 173,
+    "unreachable_building_stances": 6,
+    "reachability_ratio": 0.96648,
+    "connected_components": 4,
+    "floor_band_ys": [
+      0,
+      1,
+      2,
+      7,
+      10
+    ],
+    "floor_elevation_bands": [
+      {
+        "y": 0,
+        "feet_y": 1,
+        "stance_count": 47,
+        "reachable_count": 47,
+        "reachable": true,
+        "shortest_path_length": 1,
+        "trace": [
+          [
+            -1,
+            -1,
+            7
+          ],
+          [
+            -1,
+            0,
+            6
+          ]
+        ]
+      },
+      {
+        "y": 1,
+        "feet_y": 2,
+        "stance_count": 4,
+        "reachable_count": 4,
+        "reachable": true,
+        "shortest_path_length": 3,
+        "trace": [
+          [
+            4,
+            -1,
+            -10
+          ],
+          [
+            4,
+            0,
+            -9
+          ],
+          [
+            4,
+            0,
+            -8
+          ],
+          [
+            4,
+            1,
+            -7
+          ]
+        ]
+      },
+      {
+        "y": 2,
+        "feet_y": 3,
+        "stance_count": 76,
+        "reachable_count": 76,
+        "reachable": true,
+        "shortest_path_length": 4,
+        "trace": [
+          [
+            4,
+            -1,
+            -10
+          ],
+          [
+            4,
+            0,
+            -9
+          ],
+          [
+            4,
+            0,
+            -8
+          ],
+          [
+            4,
+            1,
+            -7
+          ],
+          [
+            4,
+            2,
+            -6
+          ]
+        ]
+      },
+      {
+        "y": 7,
+        "feet_y": 8,
+        "stance_count": 38,
+        "reachable_count": 38,
+        "reachable": true,
+        "shortest_path_length": 14,
+        "trace": [
+          [
+            6,
+            -1,
+            -10
+          ],
+          [
+            6,
+            0,
+            -9
+          ],
+          [
+            6,
+            0,
+            -8
+          ],
+          [
+            6,
+            1,
+            -7
+          ],
+          [
+            6,
+            2,
+            -6
+          ],
+          [
+            6,
+            2,
+            -5
+          ],
+          [
+            6,
+            2,
+            -4
+          ],
+          [
+            6,
+            2,
+            -3
+          ],
+          [
+            7,
+            2,
+            -3
+          ],
+          [
+            8,
+            2,
+            -3
+          ],
+          [
+            8,
+            3,
+            -2
+          ],
+          [
+            8,
+            4,
+            -1
+          ],
+          [
+            8,
+            5,
+            0
+          ],
+          [
+            8,
+            6,
+            1
+          ],
+          [
+            8,
+            7,
+            2
+          ]
+        ]
+      },
+      {
+        "y": 10,
+        "feet_y": 11,
+        "stance_count": 5,
+        "reachable_count": 0,
+        "reachable": false,
+        "shortest_path_length": null,
+        "trace": null
+      }
+    ],
+    "unreachable_islands": [
+      {
+        "size": 3,
+        "min_y": 10,
+        "max_y": 10,
+        "sample_coords": [
+          [
+            4,
+            10,
+            -1
+          ],
+          [
+            4,
+            10,
+            0
+          ],
+          [
+            4,
+            10,
+            1
+          ]
+        ]
+      },
+      {
+        "size": 2,
+        "min_y": 10,
+        "max_y": 10,
+        "sample_coords": [
+          [
+            5,
+            10,
+            3
+          ],
+          [
+            6,
+            10,
+            3
+          ]
+        ]
+      },
+      {
+        "size": 1,
+        "min_y": 4,
+        "max_y": 4,
+        "sample_coords": [
+          [
+            6,
+            4,
+            3
+          ]
+        ]
+      }
+    ]
+  },
+  "logistics": {
+    "total_item_units": 1579,
+    "distinct_items": 38,
+    "total_stacks": 50,
+    "supply_chest_count": 4,
+    "chest_slots": 16,
+    "stack_size": 64,
+    "requires_backpack_windowing": true,
+    "namespace_totals": {
+      "minecraft": 697,
+      "quark": 641,
+      "twigs": 191,
+      "supplementaries": 41,
+      "handcrafted": 9
+    },
+    "bom_by_namespace": {
+      "minecraft": {
+        "minecraft:stripped_dark_oak_log": 218,
+        "minecraft:dark_oak_planks": 102,
+        "minecraft:dark_oak_fence": 59,
+        "minecraft:polished_andesite_stairs": 57,
+        "minecraft:spruce_planks": 48,
+        "minecraft:polished_andesite": 40,
+        "minecraft:dark_oak_stairs": 36,
+        "minecraft:smooth_sandstone": 29,
+        "minecraft:light_blue_stained_glass_pane": 27,
+        "minecraft:lantern": 17,
+        "minecraft:stripped_spruce_log": 16,
+        "minecraft:polished_andesite_slab": 10,
+        "minecraft:spruce_stairs": 10,
+        "minecraft:bamboo_trapdoor": 8,
+        "minecraft:chiseled_stone_bricks": 7,
+        "minecraft:stone_bricks": 4,
+        "minecraft:dark_oak_slab": 3,
+        "minecraft:potted_bamboo": 2,
+        "minecraft:shroomlight": 2,
+        "minecraft:spruce_door": 2
+      },
+      "quark": {
+        "quark:cyan_shingles": 174,
+        "quark:cyan_shingles_slab": 145,
+        "quark:black_shingles_slab": 104,
+        "quark:vertical_spruce_planks": 80,
+        "quark:cyan_shingles_stairs": 39,
+        "quark:limestone_bricks": 24,
+        "quark:dark_oak_bookshelf": 20,
+        "quark:polished_limestone": 17,
+        "quark:spruce_bookshelf": 14,
+        "quark:black_shingles": 12,
+        "quark:black_shingles_stairs": 12
+      },
+      "twigs": {
+        "twigs:polished_tuff_bricks": 190,
+        "twigs:spruce_table": 1
+      },
+      "supplementaries": {
+        "supplementaries:daub_frame": 31,
+        "supplementaries:daub_cross_brace": 10
+      },
+      "handcrafted": {
+        "handcrafted:spruce_table": 4,
+        "handcrafted:spruce_chair": 3,
+        "handcrafted:spruce_bench": 2
+      }
+    },
+    "bom_by_item": {
+      "minecraft:stripped_dark_oak_log": 218,
+      "twigs:polished_tuff_bricks": 190,
+      "quark:cyan_shingles": 174,
+      "quark:cyan_shingles_slab": 145,
+      "quark:black_shingles_slab": 104,
+      "minecraft:dark_oak_planks": 102,
+      "quark:vertical_spruce_planks": 80,
+      "minecraft:dark_oak_fence": 59,
+      "minecraft:polished_andesite_stairs": 57,
+      "minecraft:spruce_planks": 48,
+      "minecraft:polished_andesite": 40,
+      "quark:cyan_shingles_stairs": 39,
+      "minecraft:dark_oak_stairs": 36,
+      "supplementaries:daub_frame": 31,
+      "minecraft:smooth_sandstone": 29,
+      "minecraft:light_blue_stained_glass_pane": 27,
+      "quark:limestone_bricks": 24,
+      "quark:dark_oak_bookshelf": 20,
+      "minecraft:lantern": 17,
+      "quark:polished_limestone": 17,
+      "minecraft:stripped_spruce_log": 16,
+      "quark:spruce_bookshelf": 14,
+      "quark:black_shingles": 12,
+      "quark:black_shingles_stairs": 12,
+      "minecraft:polished_andesite_slab": 10,
+      "minecraft:spruce_stairs": 10,
+      "supplementaries:daub_cross_brace": 10,
+      "minecraft:bamboo_trapdoor": 8,
+      "minecraft:chiseled_stone_bricks": 7,
+      "handcrafted:spruce_table": 4,
+      "minecraft:stone_bricks": 4,
+      "handcrafted:spruce_chair": 3,
+      "minecraft:dark_oak_slab": 3,
+      "handcrafted:spruce_bench": 2,
+      "minecraft:potted_bamboo": 2,
+      "minecraft:shroomlight": 2,
+      "minecraft:spruce_door": 2,
+      "twigs:spruce_table": 1
+    }
+  },
+  "embodiment": {
+    "high_altitude_placements": 684,
+    "estimated_scaffold_blocks": 272,
+    "directional_blocks": 403,
+    "sneak_placement_candidates": 14,
+    "max_build_height": 18,
+    "sneak_placement_sample_coords": [
+      [
+        -5,
+        4,
+        0
+      ],
+      [
+        5,
+        4,
+        3
+      ],
+      [
+        6,
+        4,
+        3
+      ],
+      [
+        5,
+        5,
+        -4
+      ],
+      [
+        6,
+        5,
+        -4
+      ],
+      [
+        -6,
+        8,
+        0
+      ],
+      [
+        -5,
+        8,
+        -1
+      ],
+      [
+        -5,
+        8,
+        1
+      ],
+      [
+        -4,
+        8,
+        0
+      ],
+      [
+        -6,
+        9,
+        0
+      ]
+    ]
+  }
+}

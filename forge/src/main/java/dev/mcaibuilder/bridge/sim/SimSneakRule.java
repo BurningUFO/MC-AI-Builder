@@ -1,12 +1,13 @@
 package dev.mcaibuilder.bridge.sim;
 
+import java.util.Locale;
 import java.util.Set;
 
 /**
  * Shared anti-swallow sneak rule: forces Shift sneak ({@code secondaryUse = true}) whenever right-clicking
- * against an interactive neighbor block (chairs, benches, tables, chests, barrels, crafting tables,
- * furnaces, doors, trapdoors, fence gates, beds, workstations, redstone controls, etc.) so block placement
- * is never swallowed by the neighbor's {@code use()} handler returning {@code CONSUME}/{@code SUCCESS}.
+ * against an interactive neighbor block (chairs, benches, tables, stools, chests, barrels, crafting tables,
+ * furnaces, stoves, doors, trapdoors, fence gates, beds, workstations, redstone controls, etc.) whether
+ * standalone (e.g. {@code quark:stool}) or underscore-suffixed (e.g. {@code handcrafted:spruce_chair}).
  */
 public final class SimSneakRule {
     private static final Set<String> INTERACTIVE_PATHS = Set.of(
@@ -22,12 +23,13 @@ public final class SimSneakRule {
             "decorated_pot"
     );
 
-    private static final String[] INTERACTIVE_SUFFIXES = {
-            "_chair", "_bench", "_couch", "_sofa", "_stool", "_seat", "_cushion",
-            "_table", "_desk", "_nightstand", "_counter", "_cupboard", "_drawer", "_cabinet", "_wardrobe",
-            "_chest", "_barrel", "_shulker_box", "_crate", "_basket", "_safe", "_sack",
-            "_door", "_trapdoor", "_fence_gate", "_bed", "_fancy_bed",
-            "_button", "_sign", "_hanging_sign", "_anvil", "_furnace", "_stove"
+    private static final String[] INTERACTIVE_ROOTS = {
+            "chair", "bench", "couch", "sofa", "stool", "seat", "cushion",
+            "table", "desk", "nightstand", "counter", "cupboard", "drawer", "cabinet", "wardrobe",
+            "chest", "barrel", "shulker_box", "crate", "basket", "safe", "sack",
+            "pedestal", "display", "lectern",
+            "door", "trapdoor", "fence_gate", "gate", "bed", "fancy_bed",
+            "button", "sign", "hanging_sign", "anvil", "furnace", "stove", "oven", "kiln"
     };
 
     private SimSneakRule() {}
@@ -37,12 +39,13 @@ public final class SimSneakRule {
             return false;
         }
         int colon = blockId.indexOf(':');
-        String path = colon >= 0 ? blockId.substring(colon + 1) : blockId;
+        String rawPath = colon >= 0 ? blockId.substring(colon + 1) : blockId;
+        String path = rawPath.toLowerCase(Locale.ROOT);
         if (INTERACTIVE_PATHS.contains(path) || path.startsWith("potted_")) {
             return true;
         }
-        for (String suffix : INTERACTIVE_SUFFIXES) {
-            if (path.endsWith(suffix)) {
+        for (String root : INTERACTIVE_ROOTS) {
+            if (path.equals(root) || path.endsWith("_" + root)) {
                 return true;
             }
         }

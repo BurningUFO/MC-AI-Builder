@@ -136,6 +136,11 @@ class BaseResolutionTests(TestCase):
 
     @skipUnless(mc_paths.BMC4_PACK.is_dir(), "local mc-test/base/bmc4-pack is not present")
     def test_launcher_resolves_the_local_base(self):
+        try:
+            list((mc_paths.BMC4_PACK / "mods").glob("*.jar"))
+            (mc_paths.BMC4_PACK / "acceptance.json").read_text(encoding="utf-8")
+        except PermissionError:
+            self.skipTest("local mc-test/base/bmc4-pack is OS-locked (PermissionError)")
         self.assertEqual(isolated_pack(), mc_paths.BMC4_PACK)
 
     def test_construction_default_config_follows_the_active_run(self):

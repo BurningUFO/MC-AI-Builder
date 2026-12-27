@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
 
 /**
  * 4-Phase + 5x4x5 Reach-Cluster + Peel-the-Onion Retreat Scheduler shared between {@code BuildPlan}
@@ -24,6 +25,9 @@ public final class PhaseClusterScheduler {
     public static final int CLUSTER_SPAN_X = 5;
     public static final int CLUSTER_SPAN_Y = 4;
     public static final int CLUSTER_SPAN_Z = 5;
+
+    private static final double CO_REACH_SEPARATION_SQR = 4.0;
+    private static final double SHORT_HOP_SQR = 6.25;
 
     private static final Comparator<SimPos> BUILD_POS_ORDER = Comparator
             .comparingInt(SimPos::y)
@@ -141,6 +145,10 @@ public final class PhaseClusterScheduler {
         //    and Story-1 circulation stairs up to y<=5) has continuous 6-connected support rooted in terrainGrounded.
         ensurePhaseOneGroundSupportClosure(inputs, byWorld, phaseByWorld, deferByWorld, terrainGrounded);
 
+        // 3a. Promote solid load-bearing FURNISHING blocks (e.g. structural glass dome/greenhouse panels) that
+        //     connect otherwise-stranded STRUCTURE or ROOF blocks to the grounded shell.
+        promoteLoadBearingFurnishings(inputs, byWorld, phaseByWorld, deferByWorld, terrainGrounded);
+
         // 3b. Promote roof-mounted dormers/cupolas/chimneys (STRUCTURE components disconnected from ground without ROOF)
         //     into ROOF so they are built after the roof shingles supporting them!
         promoteRoofMountedStructures(inputs, byWorld, phaseByWorld, deferByWorld, terrainGrounded);
@@ -149,6 +157,9 @@ public final class PhaseClusterScheduler {
         //     and a solid roof/ceiling (y+1) with no 2-block-high adjacent stance must be placed before the
         //     ceiling seals the 1-block crawlspace overhead.
         promoteCrawlspaceFurnishings(inputs, byWorld, phaseByWorld, deferByWorld);
+
+        // 3d. Enforce global required-support phase monotonicity so attachments/lights never precede their support.
+        enforceRequiredSupportPhaseMonotonicity(inputs, byWorld, phaseByWorld, deferByWorld);
 
         for (SimTarget t : inputs) {
             if (t.state.isPairedLower()) {
@@ -190,50 +201,669 @@ public final class PhaseClusterScheduler {
         scheduleRoof(phase3, explicitCluster, deferByWorld, placedSoFar, terrainGrounded, result);
         scheduleFurnishing(phase4, byWorld, explicitCluster, deferByWorld, placedSoFar, terrainGrounded, result);
 
-        return List.copyOf(result);
+        return List.copyOf(finalizeScheduleInvariants(result, byWorld, terrainGrounded::contains));
+    }
+
+    private static List<ScheduledTarget> finalizeScheduleInvariants(
+            List<ScheduledTarget> rawScheduled,
+            Map<SimPos, SimTarget> byWorld,
+            Predicate<SimPos> terrainSupportPred) {
+        if (rawScheduled.isEmpty()) {
+            return rawScheduled;
+        }
+        Map<SimPos, BuildPhase> phaseByPos = new HashMap<>(rawScheduled.size() * 2);
+        for (ScheduledTarget st : rawScheduled) {
+            phaseByPos.put(st.world(), st.contract().phase());
+        }
+        Set<SimPos> groundedEarly = new HashSet<>(rawScheduled.size() * 2);
+        ArrayDeque<SimPos> bfs = new ArrayDeque<>();
+        for (ScheduledTarget st : rawScheduled) {
+            BuildPhase p = st.contract().phase();
+            SimPos reqSup = VoxelReach.requiredSupportBlock(st.world(), st.state());
+            if (reqSup != null && byWorld.containsKey(reqSup)) {
+                continue;
+            }
+            if ((p == BuildPhase.FOUNDATION_STAIRS || p == BuildPhase.STRUCTURE)
+                    && terrainSupportPred.test(st.world())
+                    && groundedEarly.add(st.world())) {
+                bfs.add(st.world());
+            }
+        }
+        while (!bfs.isEmpty()) {
+            SimPos cur = bfs.removeFirst();
+            for (SimFace f : SimFace.values()) {
+                SimPos nb = cur.relative(f);
+                BuildPhase np = phaseByPos.get(nb);
+                if ((np == BuildPhase.FOUNDATION_STAIRS || np == BuildPhase.STRUCTURE) && !groundedEarly.contains(nb)) {
+                    SimTarget nbTarget = byWorld.get(nb);
+                    SimPos reqSup = nbTarget != null ? VoxelReach.requiredSupportBlock(nb, nbTarget.state) : null;
+                    if (reqSup != null && byWorld.containsKey(reqSup) && !cur.equals(reqSup)) {
+                        continue;
+                    }
+                    groundedEarly.add(nb);
+                    bfs.addLast(nb);
+                }
+            }
+        }
+
+        List<ScheduledTarget> demotedToRoof = new ArrayList<>();
+        List<ScheduledTarget> demotedToFurnishing = new ArrayList<>();
+        List<ScheduledTarget> kept = new ArrayList<>(rawScheduled.size());
+        for (ScheduledTarget st : rawScheduled) {
+            if (st.contract().phase() == BuildPhase.STRUCTURE && !groundedEarly.contains(st.world())) {
+                SimTarget orig = byWorld.get(st.world());
+                boolean toFurnishing = st.state().isTrapdoor()
+                        || (orig != null && orig.hasExplicitContract() && orig.explicitContract() != null
+                            && orig.explicitContract().phase() == BuildPhase.FURNISHING);
+                BuildPhase targetPhase = toFurnishing ? BuildPhase.FURNISHING : BuildPhase.ROOF;
+                StepContract updated = new StepContract(
+                        targetPhase,
+                        st.contract().clusterId() != null ? st.contract().clusterId() : "cupola_deferred",
+                        st.contract().deferOnShortage()
+                );
+                ScheduledTarget moved = new ScheduledTarget(
+                        st.originalIndex(), st.local(), st.world(), st.state(), updated
+                );
+                if (toFurnishing) {
+                    demotedToFurnishing.add(moved);
+                } else {
+                    demotedToRoof.add(moved);
+                }
+                continue;
+            }
+            kept.add(st);
+        }
+        List<ScheduledTarget> combined = rawScheduled;
+        if (!demotedToRoof.isEmpty() || !demotedToFurnishing.isEmpty()) {
+            Comparator<ScheduledTarget> byPos = Comparator
+                    .comparingInt((ScheduledTarget t) -> t.world().y())
+                    .thenComparingInt(t -> t.world().z())
+                    .thenComparingInt(t -> t.world().x());
+            if (!demotedToRoof.isEmpty()) {
+                demotedToRoof.sort(byPos);
+                int roofInsertIdx = kept.size();
+                for (int i = 0; i < kept.size(); i++) {
+                    if (kept.get(i).contract().phase() == BuildPhase.FURNISHING) {
+                        roofInsertIdx = i;
+                        break;
+                    }
+                }
+                kept.addAll(roofInsertIdx, demotedToRoof);
+            }
+            if (!demotedToFurnishing.isEmpty()) {
+                demotedToFurnishing.sort(Comparator
+                        .comparingInt((ScheduledTarget t) -> t.world().y()).reversed()
+                        .thenComparingInt(t -> t.world().z())
+                        .thenComparingInt(t -> t.world().x()));
+                int furnInsertIdx = kept.size();
+                for (int i = 0; i < kept.size(); i++) {
+                    if (kept.get(i).contract().phase() == BuildPhase.FURNISHING) {
+                        furnInsertIdx = i;
+                        break;
+                    }
+                }
+                kept.addAll(furnInsertIdx, demotedToFurnishing);
+            }
+            combined = kept;
+        }
+        combined = enforceFinalRequiredSupportPhaseMonotonicity(combined, byWorld);
+        return ensureTopDownStackedOpenTrapdoors(
+                ensureWithinPhaseNeighborSupportOrder(combined, byWorld, terrainSupportPred)
+        );
+    }
+
+    private static List<ScheduledTarget> enforceFinalRequiredSupportPhaseMonotonicity(
+            List<ScheduledTarget> scheduled,
+            Map<SimPos, SimTarget> byWorld) {
+        List<ScheduledTarget> cur = new ArrayList<>(scheduled);
+        for (int guard = 0; guard < 8; guard++) {
+            Map<SimPos, BuildPhase> phaseByPos = new HashMap<>(cur.size() * 2);
+            for (ScheduledTarget st : cur) {
+                phaseByPos.put(st.world(), st.contract().phase());
+            }
+            Map<SimPos, BuildPhase> targetDemotions = new HashMap<>();
+            for (ScheduledTarget st : cur) {
+                SimPos reqSup = VoxelReach.requiredSupportBlock(st.world(), st.state());
+                if (reqSup == null || !byWorld.containsKey(reqSup)) {
+                    continue;
+                }
+                BuildPhase supPhase = phaseByPos.get(reqSup);
+                if (supPhase != null && st.contract().phase().ordinal() < supPhase.ordinal()) {
+                    targetDemotions.put(st.world(), supPhase);
+                    if (st.state().isPairedLower() && phaseByPos.containsKey(st.world().above())) {
+                        targetDemotions.put(st.world().above(), supPhase);
+                    }
+                }
+            }
+            if (targetDemotions.isEmpty()) {
+                break;
+            }
+            Map<BuildPhase, List<ScheduledTarget>> byPhase = new LinkedHashMap<>();
+            for (BuildPhase bp : BuildPhase.values()) {
+                byPhase.put(bp, new ArrayList<>());
+            }
+            Map<BuildPhase, List<ScheduledTarget>> movedByPhase = new LinkedHashMap<>();
+            for (BuildPhase bp : BuildPhase.values()) {
+                movedByPhase.put(bp, new ArrayList<>());
+            }
+            for (ScheduledTarget st : cur) {
+                BuildPhase movedTo = targetDemotions.get(st.world());
+                if (movedTo != null) {
+                    StepContract updated = new StepContract(
+                            movedTo,
+                            st.contract().clusterId(),
+                            st.contract().deferOnShortage()
+                    );
+                    movedByPhase.get(movedTo).add(new ScheduledTarget(
+                            st.originalIndex(), st.local(), st.world(), st.state(), updated
+                    ));
+                } else {
+                    byPhase.get(st.contract().phase()).add(st);
+                }
+            }
+            List<ScheduledTarget> rebuilt = new ArrayList<>(cur.size());
+            for (BuildPhase bp : BuildPhase.values()) {
+                rebuilt.addAll(byPhase.get(bp));
+                rebuilt.addAll(movedByPhase.get(bp));
+            }
+            cur = rebuilt;
+        }
+        return cur;
+    }
+
+    private static List<ScheduledTarget> ensureTopDownStackedOpenTrapdoors(List<ScheduledTarget> scheduled) {
+        List<ScheduledTarget> out = new ArrayList<>(scheduled);
+        boolean changed = true;
+        int guard = 0;
+        while (changed && guard++ < 8) {
+            changed = false;
+            Map<SimPos, Integer> openTrapdoorIdx = new HashMap<>();
+            for (int i = 0; i < out.size(); i++) {
+                ScheduledTarget st = out.get(i);
+                if (st.state().isTrapdoor() && "true".equals(st.state().properties().get("open"))) {
+                    openTrapdoorIdx.put(st.world(), i);
+                }
+            }
+            for (int i = 0; i < out.size(); i++) {
+                ScheduledTarget lower = out.get(i);
+                if (!lower.state().isTrapdoor() || !"true".equals(lower.state().properties().get("open"))) {
+                    continue;
+                }
+                Integer upperIdx = openTrapdoorIdx.get(lower.world().above());
+                if (upperIdx != null && upperIdx > i
+                        && out.get(upperIdx).contract().phase() == lower.contract().phase()) {
+                    ScheduledTarget upper = out.remove((int) upperIdx);
+                    out.add(i, upper);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static List<ScheduledTarget> ensureWithinPhaseNeighborSupportOrder(
+            List<ScheduledTarget> scheduled,
+            Map<SimPos, SimTarget> byWorld,
+            Predicate<SimPos> terrainSupportPred) {
+        List<ScheduledTarget> out = new ArrayList<>(scheduled.size());
+        Set<SimPos> placed = new HashSet<>(scheduled.size() * 2);
+        int idx = 0;
+        while (idx < scheduled.size()) {
+            BuildPhase phase = scheduled.get(idx).contract().phase();
+            int end = idx;
+            while (end < scheduled.size() && scheduled.get(end).contract().phase() == phase) {
+                end++;
+            }
+            List<ScheduledTarget> deferred = new ArrayList<>();
+            for (int i = idx; i < end; i++) {
+                ScheduledTarget st = scheduled.get(i);
+                if (st.state().isUpperHalf()
+                        || hasOrientableScheduledOrTerrainNeighbor(st.world(), st.state(), placed, byWorld, terrainSupportPred)) {
+                    out.add(st);
+                    placed.add(st.world());
+                    drainNewlySupported(deferred, out, placed, byWorld, terrainSupportPred, true);
+                } else {
+                    deferred.add(st);
+                }
+            }
+            drainNewlySupported(deferred, out, placed, byWorld, terrainSupportPred, true);
+            while (!deferred.isEmpty()) {
+                int bestIdx = -1;
+                int bestY = Integer.MAX_VALUE;
+                for (int i = 0; i < deferred.size(); i++) {
+                    ScheduledTarget cand = deferred.get(i);
+                    SimPos reqSup = VoxelReach.requiredSupportBlock(cand.world(), cand.state());
+                    if (reqSup != null && byWorld.containsKey(reqSup) && !placed.contains(reqSup)) {
+                        continue;
+                    }
+                    if (hasScheduledOrTerrainNeighbor(cand.world(), placed, terrainSupportPred)
+                            && cand.world().y() < bestY) {
+                        bestY = cand.world().y();
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < 0) {
+                    // Fallback: emit lowest-Y deferred block not waiting on an unplaced required support first.
+                    for (int i = 0; i < deferred.size(); i++) {
+                        ScheduledTarget cand = deferred.get(i);
+                        SimPos reqSup = VoxelReach.requiredSupportBlock(cand.world(), cand.state());
+                        if (reqSup != null && byWorld.containsKey(reqSup) && !placed.contains(reqSup)) {
+                            continue;
+                        }
+                        if (cand.world().y() < bestY) {
+                            bestY = cand.world().y();
+                            bestIdx = i;
+                        }
+                    }
+                }
+                if (bestIdx < 0) {
+                    break;
+                }
+                ScheduledTarget seed = deferred.remove(bestIdx);
+                out.add(seed);
+                placed.add(seed.world());
+                drainNewlySupported(deferred, out, placed, byWorld, terrainSupportPred, true);
+            }
+            for (ScheduledTarget rem : deferred) {
+                out.add(rem);
+                placed.add(rem.world());
+            }
+            idx = end;
+        }
+        return out;
+    }
+
+    private static void drainNewlySupported(List<ScheduledTarget> deferred,
+                                            List<ScheduledTarget> out,
+                                            Set<SimPos> placed,
+                                            Map<SimPos, SimTarget> byWorld,
+                                            Predicate<SimPos> terrainSupportPred,
+                                            boolean requireAxisOrientation) {
+        boolean progress = !deferred.isEmpty();
+        while (progress) {
+            progress = false;
+            for (int i = deferred.size() - 1; i >= 0; i--) {
+                ScheduledTarget cand = deferred.get(i);
+                boolean ready = requireAxisOrientation
+                        ? hasOrientableScheduledOrTerrainNeighbor(cand.world(), cand.state(), placed, byWorld, terrainSupportPred)
+                        : hasScheduledOrTerrainNeighbor(cand.world(), placed, terrainSupportPred);
+                if (ready) {
+                    deferred.remove(i);
+                    out.add(cand);
+                    placed.add(cand.world());
+                    progress = true;
+                }
+            }
+        }
+    }
+
+    private static boolean hasOrientableScheduledOrTerrainNeighbor(
+            SimPos pos,
+            SimBlockState state,
+            Set<SimPos> placed,
+            Map<SimPos, SimTarget> byWorld,
+            Predicate<SimPos> terrainSupportPred) {
+        SimPos reqSup = state != null ? VoxelReach.requiredSupportBlock(pos, state) : null;
+        if (reqSup != null && byWorld.containsKey(reqSup)) {
+            return placed.contains(reqSup);
+        }
+        String axis = state != null ? state.properties().get("axis") : null;
+        if ("y".equals(axis)) {
+            return placed.contains(pos.below()) || placed.contains(pos.above()) || terrainSupportPred.test(pos);
+        }
+        if ("x".equals(axis)) {
+            return placed.contains(pos.relative(SimFace.WEST)) || placed.contains(pos.relative(SimFace.EAST));
+        }
+        if ("z".equals(axis)) {
+            return placed.contains(pos.relative(SimFace.NORTH)) || placed.contains(pos.relative(SimFace.SOUTH));
+        }
+        return hasScheduledOrTerrainNeighbor(pos, placed, terrainSupportPred);
+    }
+
+    private static boolean hasScheduledOrTerrainNeighbor(SimPos pos,
+                                                         Set<SimPos> placed,
+                                                         Predicate<SimPos> terrainSupportPred) {
+        if (terrainSupportPred.test(pos)) {
+            return true;
+        }
+        for (SimFace f : SimFace.values()) {
+            if (placed.contains(pos.relative(f))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void promoteCrawlspaceFurnishings(List<SimTarget> inputs,
                                                      Map<SimPos, SimTarget> byWorld,
                                                      Map<SimPos, BuildPhase> phaseByWorld,
                                                      Map<SimPos, Boolean> deferByWorld) {
+        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
         for (SimTarget t : inputs) {
-            if (phaseByWorld.get(t.world) != BuildPhase.FURNISHING || tHasExplicitLock(t)
-                    || furnishingSubRank(t.state) >= 2) {
-                continue;
+            minX = Math.min(minX, t.world.x());
+            minY = Math.min(minY, t.world.y());
+            minZ = Math.min(minZ, t.world.z());
+            maxX = Math.max(maxX, t.world.x());
+            maxY = Math.max(maxY, t.world.y());
+            maxZ = Math.max(maxZ, t.world.z());
+        }
+        final int fMinX = minX - 6, fMinY = minY - 6, fMinZ = minZ - 6;
+        final int fMaxX = maxX + 6, fMaxY = maxY + 6, fMaxZ = maxZ + 6;
+        final int groundFloorY = minY - 1;
+
+        VoxelWorldView postRoofView = new VoxelWorldView() {
+            @Override
+            public boolean inBounds(SimPos pos) {
+                return pos.x() >= fMinX && pos.x() <= fMaxX
+                        && pos.y() >= fMinY && pos.y() <= fMaxY
+                        && pos.z() >= fMinZ && pos.z() <= fMaxZ;
             }
-            SimTarget below = byWorld.get(t.world.below());
-            SimTarget above = byWorld.get(t.world.above());
-            if (below == null || above == null || below.state.isPassable() || above.state.isPassable()) {
-                continue;
+
+            @Override
+            public boolean canTravelAt(SimPos pos) {
+                return inBounds(pos);
             }
-            BuildPhase belowPhase = phaseByWorld.get(below.world);
-            BuildPhase abovePhase = phaseByWorld.get(above.world);
-            if (belowPhase == BuildPhase.FURNISHING || abovePhase == BuildPhase.FURNISHING) {
-                continue;
+
+            @Override
+            public boolean canBuildAt(SimPos pos) {
+                return inBounds(pos);
             }
-            boolean hasTwoBlockAdjacentStance = false;
-            for (SimFace dir : SimFace.HORIZONTAL) {
-                SimPos nb = t.world.relative(dir);
-                SimTarget nbFloor = byWorld.get(nb.below());
-                SimTarget nbFeet = byWorld.get(nb);
-                SimTarget nbHead = byWorld.get(nb.above());
-                boolean walkableFloor = nbFloor != null && !nbFloor.state.isPassable();
-                boolean clearFeet = nbFeet == null || nbFeet.state.isPassable()
-                        || phaseByWorld.get(nbFeet.world) == BuildPhase.FURNISHING;
-                boolean clearHead = nbHead == null || nbHead.state.isPassable()
-                        || phaseByWorld.get(nbHead.world) == BuildPhase.FURNISHING;
-                if (walkableFloor && clearFeet && clearHead) {
-                    hasTwoBlockAdjacentStance = true;
-                    break;
+
+            @Override
+            public boolean isProtectedFacility(SimPos pos) {
+                return false;
+            }
+
+            @Override
+            public SimBlockState getBlock(SimPos pos) {
+                SimTarget t = byWorld.get(pos);
+                if (t != null && phaseByWorld.get(pos) != BuildPhase.FURNISHING) {
+                    return t.state;
+                }
+                if (pos.y() <= groundFloorY) {
+                    return SimBlockState.STONE;
+                }
+                return SimBlockState.AIR;
+            }
+        };
+
+        boolean changed = true;
+        int guard = 0;
+        while (changed && guard++ < 5) {
+            changed = false;
+            for (SimTarget t : inputs) {
+                if (phaseByWorld.get(t.world) != BuildPhase.FURNISHING) {
+                    continue;
+                }
+                if (t.state.id().contains("bookshelf")) {
+                    continue;
+                }
+                SimTarget below = byWorld.get(t.world.below());
+                SimPos reqSupPos = VoxelReach.requiredSupportBlock(t.world, t.state);
+                SimTarget reqSup = reqSupPos != null ? byWorld.get(reqSupPos) : below;
+                if (reqSup != null && phaseByWorld.get(reqSup.world) == BuildPhase.FURNISHING) {
+                    continue;
+                }
+                List<SimPos> stances = VoxelReach.candidateStances(postRoofView, t.world, null, 3);
+                boolean hasPostRoofAim = false;
+                for (SimPos stance : stances) {
+                    if (VoxelReach.choosePlacementAim(postRoofView, t.world, t.state, false, stance) != null) {
+                        hasPostRoofAim = true;
+                        break;
+                    }
+                }
+                if (!hasPostRoofAim) {
+                    BuildPhase supPhase = reqSup != null
+                            ? phaseByWorld.get(reqSup.world)
+                            : (below != null ? phaseByWorld.get(below.world) : null);
+                    BuildPhase promoted = (supPhase == BuildPhase.ROOF) ? BuildPhase.ROOF : BuildPhase.STRUCTURE;
+                    phaseByWorld.put(t.world, promoted);
+                    deferByWorld.put(t.world, false);
+                    changed = true;
                 }
             }
-            if (!hasTwoBlockAdjacentStance) {
-                BuildPhase promoted = (belowPhase == BuildPhase.ROOF) ? BuildPhase.ROOF : BuildPhase.STRUCTURE;
-                phaseByWorld.put(t.world, promoted);
-                deferByWorld.put(t.world, false);
+        }
+    }
+
+    private static void enforceRequiredSupportPhaseMonotonicity(List<SimTarget> inputs,
+                                                                Map<SimPos, SimTarget> byWorld,
+                                                                Map<SimPos, BuildPhase> phaseByWorld,
+                                                                Map<SimPos, Boolean> deferByWorld) {
+        boolean changed = true;
+        int guard = 0;
+        while (changed && guard++ < 16) {
+            changed = false;
+            for (SimTarget t : inputs) {
+                SimPos reqSupPos = VoxelReach.requiredSupportBlock(t.world, t.state);
+                if (reqSupPos == null) {
+                    continue;
+                }
+                SimTarget sup = byWorld.get(reqSupPos);
+                if (sup == null) {
+                    continue;
+                }
+                BuildPhase targetPhase = phaseByWorld.get(t.world);
+                BuildPhase supPhase = phaseByWorld.get(sup.world);
+                if (targetPhase == null || supPhase == null || targetPhase.ordinal() >= supPhase.ordinal()) {
+                    continue;
+                }
+                boolean isAttachment = t.state.isLight() || t.state.isPassable()
+                        || t.state.isFlowerPotOrPotted() || t.state.isCarpet();
+                boolean canPromoteSup = supPhase == BuildPhase.FURNISHING
+                        && !tHasExplicitLock(sup)
+                        && sup.state.canClickForSupport()
+                        && !sup.state.isPassable()
+                        && !sup.state.isLight()
+                        && !sup.state.isDoor();
+                if (!isAttachment && canPromoteSup) {
+                    phaseByWorld.put(sup.world, targetPhase);
+                    deferByWorld.put(sup.world, false);
+                } else {
+                    phaseByWorld.put(t.world, supPhase);
+                }
+                changed = true;
             }
         }
+    }
+
+    private static boolean isLoadBearingFurnishingCandidate(SimTarget t) {
+        return t != null
+                && !tHasExplicitLock(t)
+                && t.state.canClickForSupport()
+                && !t.state.isPassable()
+                && !t.state.isLight()
+                && !t.state.isDoor();
+    }
+
+    private static Set<SimPos> computeGroundedNonFurnishing(Map<SimPos, SimTarget> byWorld,
+                                                            Map<SimPos, BuildPhase> phaseByWorld,
+                                                            Set<SimPos> terrainGrounded) {
+        Set<SimPos> grounded = new HashSet<>(byWorld.size() * 2);
+        ArrayDeque<SimPos> q = new ArrayDeque<>();
+        for (SimPos root : terrainGrounded) {
+            BuildPhase rp = phaseByWorld.get(root);
+            if (rp != null && rp != BuildPhase.FURNISHING && grounded.add(root)) {
+                q.addLast(root);
+            }
+        }
+        while (!q.isEmpty()) {
+            SimPos cur = q.removeFirst();
+            for (SimFace dir : SimFace.values()) {
+                SimPos nb = cur.relative(dir);
+                if (!byWorld.containsKey(nb) || grounded.contains(nb)) {
+                    continue;
+                }
+                BuildPhase np = phaseByWorld.get(nb);
+                if (np != null && np != BuildPhase.FURNISHING) {
+                    grounded.add(nb);
+                    q.addLast(nb);
+                }
+            }
+        }
+        return grounded;
+    }
+
+    private static void promoteLoadBearingFurnishings(List<SimTarget> inputs,
+                                                      Map<SimPos, SimTarget> byWorld,
+                                                      Map<SimPos, BuildPhase> phaseByWorld,
+                                                      Map<SimPos, Boolean> deferByWorld,
+                                                      Set<SimPos> terrainGrounded) {
+        // Compute non-FURNISHING targets reachable from terrainGrounded via {FOUNDATION_STAIRS, STRUCTURE, ROOF}.
+        Set<SimPos> grounded = computeGroundedNonFurnishing(byWorld, phaseByWorld, terrainGrounded);
+        List<SimTarget> disconnected = new ArrayList<>();
+        for (SimTarget t : inputs) {
+            BuildPhase p = phaseByWorld.get(t.world);
+            if ((p == BuildPhase.STRUCTURE || p == BuildPhase.ROOF) && !grounded.contains(t.world)) {
+                disconnected.add(t);
+            }
+        }
+        if (disconnected.isEmpty()) {
+            return;
+        }
+
+        // Pass A (Vertical column load): iteratively promote solid canClickForSupport() FURNISHING blocks
+        // directly beneath disconnected STRUCTURE/ROOF targets (propagating downward through vertical columns).
+        Set<SimPos> activeLoad = new HashSet<>(disconnected.size() * 2);
+        for (SimTarget t : disconnected) {
+            activeLoad.add(t.world);
+        }
+        boolean colChanged = true;
+        while (colChanged) {
+            colChanged = false;
+            List<SimPos> snapshot = new ArrayList<>(activeLoad);
+            for (SimPos uPos : snapshot) {
+                BuildPhase uPhase = phaseByWorld.get(uPos);
+                if (uPhase == null || uPhase == BuildPhase.FURNISHING) {
+                    continue;
+                }
+                SimPos belowPos = uPos.below();
+                SimTarget g = byWorld.get(belowPos);
+                if (g == null || phaseByWorld.get(belowPos) != BuildPhase.FURNISHING
+                        || !isLoadBearingFurnishingCandidate(g)) {
+                    continue;
+                }
+                BuildPhase promotedPhase = (uPhase == BuildPhase.ROOF) ? BuildPhase.ROOF : BuildPhase.STRUCTURE;
+                phaseByWorld.put(belowPos, promotedPhase);
+                deferByWorld.put(belowPos, false);
+                activeLoad.add(belowPos);
+                colChanged = true;
+            }
+        }
+
+        // Recompute grounded set after Pass A; if any STRUCTURE/ROOF targets remain disconnected (e.g. curved glass
+        // dome panels spanning over air), bridge them via Pass B 0-1 shortest-path BFS from terrainGrounded.
+        grounded = computeGroundedNonFurnishing(byWorld, phaseByWorld, terrainGrounded);
+        List<SimTarget> remainingDisconnected = new ArrayList<>();
+        for (SimTarget t : inputs) {
+            BuildPhase p = phaseByWorld.get(t.world);
+            if ((p == BuildPhase.STRUCTURE || p == BuildPhase.ROOF) && !grounded.contains(t.world)) {
+                remainingDisconnected.add(t);
+            }
+        }
+        if (remainingDisconnected.isEmpty()) {
+            return;
+        }
+
+        Map<SimPos, Integer> dist = new HashMap<>(inputs.size() * 2);
+        Map<SimPos, SimPos> parent = new HashMap<>(inputs.size() * 2);
+        PriorityQueueForClosure queue = new PriorityQueueForClosure();
+
+        for (SimPos root : terrainGrounded) {
+            SimTarget rt = byWorld.get(root);
+            if (rt == null) {
+                continue;
+            }
+            BuildPhase rp = phaseByWorld.get(root);
+            if (rp != null && rp != BuildPhase.FURNISHING) {
+                dist.put(root, 0);
+                parent.put(root, null);
+                queue.push(root, 0);
+            } else if (rp == BuildPhase.FURNISHING && isLoadBearingFurnishingCandidate(rt)) {
+                dist.put(root, 1);
+                parent.put(root, null);
+                queue.push(root, 1);
+            }
+        }
+
+        while (!queue.isEmpty()) {
+            PriorityQueueForClosure.Entry cur = queue.pop();
+            Integer best = dist.get(cur.pos);
+            if (best == null || cur.cost > best) {
+                continue;
+            }
+            for (SimFace dir : SimFace.values()) {
+                SimPos next = cur.pos.relative(dir);
+                SimTarget nt = byWorld.get(next);
+                if (nt == null) {
+                    continue;
+                }
+                BuildPhase np = phaseByWorld.get(next);
+                int stepWeight;
+                if (np != null && np != BuildPhase.FURNISHING) {
+                    stepWeight = 0;
+                } else if (np == BuildPhase.FURNISHING && isLoadBearingFurnishingCandidate(nt)) {
+                    stepWeight = isDeferrableFurnishing(nt.state) ? 2 : 1;
+                } else {
+                    continue;
+                }
+                int candCost = cur.cost + stepWeight;
+                Integer prev = dist.get(next);
+                if (prev == null || candCost < prev) {
+                    dist.put(next, candCost);
+                    parent.put(next, cur.pos);
+                    queue.push(next, candCost);
+                }
+            }
+        }
+
+        for (SimTarget target : remainingDisconnected) {
+            if (!dist.containsKey(target.world)) {
+                continue;
+            }
+            BuildPhase targetPhase = phaseByWorld.get(target.world);
+            // Determine whether all non-furnishing ancestors/dependents on this branch are ROOF.
+            boolean allRoofBranch = (targetPhase == BuildPhase.ROOF);
+            if (allRoofBranch) {
+                SimPos probe = parent.get(target.world);
+                while (probe != null) {
+                    BuildPhase pp = phaseByWorld.get(probe);
+                    if (pp != null && pp != BuildPhase.FURNISHING) {
+                        if (pp != BuildPhase.ROOF) {
+                            allRoofBranch = false;
+                        }
+                        break;
+                    }
+                    probe = parent.get(probe);
+                }
+            }
+            BuildPhase promotedPhase = allRoofBranch ? BuildPhase.ROOF : BuildPhase.STRUCTURE;
+            SimPos cur = parent.get(target.world);
+            while (cur != null) {
+                SimTarget ct = byWorld.get(cur);
+                BuildPhase cp = phaseByWorld.get(cur);
+                if (ct != null && cp == BuildPhase.FURNISHING && isLoadBearingFurnishingCandidate(ct)) {
+                    phaseByWorld.put(cur, promotedPhase);
+                    deferByWorld.put(cur, false);
+                } else if (ct != null && cp == BuildPhase.ROOF && promotedPhase == BuildPhase.STRUCTURE
+                        && !tHasExplicitLock(ct) && isLoadBearingFurnishingCandidate(ct)
+                        && isFurnishingGlazing(ct.state)) {
+                    // Upgrade already-promoted glass link from ROOF to STRUCTURE if a STRUCTURE branch also needs it.
+                    phaseByWorld.put(cur, BuildPhase.STRUCTURE);
+                    deferByWorld.put(cur, false);
+                }
+                cur = parent.get(cur);
+            }
+        }
+    }
+
+    private static boolean isFurnishingGlazing(SimBlockState s) {
+        if (s == null) {
+            return false;
+        }
+        String p = s.path();
+        return "glass".equals(p) || p.endsWith("_stained_glass") || p.endsWith("_pane") || "iron_bars".equals(p);
     }
 
     private static void promoteRoofMountedStructures(List<SimTarget> inputs,
@@ -241,6 +871,22 @@ public final class PhaseClusterScheduler {
                                                      Map<SimPos, BuildPhase> phaseByWorld,
                                                      Map<SimPos, Boolean> deferByWorld,
                                                      Set<SimPos> terrainGrounded) {
+        // First promote any STRUCTURE column resting directly on top of a ROOF block so upper gable/dormer masonry
+        // never caps a sloped roof course underneath before that roof course is placed.
+        boolean columnChanged = true;
+        while (columnChanged) {
+            columnChanged = false;
+            for (SimTarget t : inputs) {
+                if (phaseByWorld.get(t.world) == BuildPhase.STRUCTURE
+                        && !tHasExplicitLock(t)
+                        && phaseByWorld.get(t.world.below()) == BuildPhase.ROOF) {
+                    phaseByWorld.put(t.world, BuildPhase.ROOF);
+                    deferByWorld.put(t.world, false);
+                    columnChanged = true;
+                }
+            }
+        }
+
         Set<SimPos> groundedStructure = new HashSet<>(inputs.size() * 2);
         ArrayDeque<SimPos> q = new ArrayDeque<>();
         for (SimPos root : terrainGrounded) {
@@ -615,7 +1261,11 @@ public final class PhaseClusterScheduler {
         }
         if (isNonRoofBottomStair(t) && !circulationStairsWorld.contains(t.world)
                 && t.local.y() > 1 && !byLocal.containsKey(t.local.above())) {
-            return true;
+            SimTarget belowLocal = byLocal.get(t.local.below());
+            if (belowLocal != null && !belowLocal.state.isLight() && !belowLocal.state.isPassable()
+                    && !belowLocal.state.isDoor() && !belowLocal.state.isTrapdoor()) {
+                return true;
+            }
         }
         return false;
     }
@@ -717,7 +1367,8 @@ public final class PhaseClusterScheduler {
                 }
                 cursor = patch.get(patch.size() - 1).world;
             }
-            appendSupportOrdered(stage, placedSoFar, terrainGrounded, out);
+            appendSupportOrdered(stage, placedSoFar, terrainGrounded, Map.of(),
+                    target -> (int) Math.sqrt(minDistSqrToAnchors(target.world, circulationAnchors)), out);
         }
 
         if (!firstStairs.isEmpty()) {
@@ -769,6 +1420,7 @@ public final class PhaseClusterScheduler {
             int band = bandEntry.getKey();
             List<SimTarget> bandItems = bandEntry.getValue();
             int bandMaxY = bandItems.stream().mapToInt(t -> t.local.y()).max().orElse(0);
+            boolean hasOverheadDeck = bandMaxY >= baseOffset + 2;
 
             List<SimTarget> mainCells = new ArrayList<>();
             List<SimTarget> bandStairs = new ArrayList<>();
@@ -804,10 +1456,10 @@ public final class PhaseClusterScheduler {
                     List<SimTarget> cluster = storyClusters.get(ck);
                     cluster.sort(Comparator
                             // Place walls (y < bandMaxY) outside-in first, then cap overhead ceiling deck (y == bandMaxY) far-to-near!
-                            .comparing((SimTarget t) -> t.local.y() == bandMaxY && bandMaxY >= baseOffset + 2)
-                            .thenComparingInt((SimTarget t) -> -outerChebyshevDist(t.world, centerX, centerZ))
+                            .comparing((SimTarget t) -> hasOverheadDeck && t.local.y() == bandMaxY)
+                            .thenComparingInt(t -> hasOverheadDeck ? -outerChebyshevDist(t.world, centerX, centerZ) : 0)
                             .thenComparingInt(t -> t.world.y())
-                            .thenComparingDouble((SimTarget t) -> -minDistSqrToAnchors(t.world, circulationAnchors))
+                            .thenComparingDouble(t -> hasOverheadDeck ? -minDistSqrToAnchors(t.world, circulationAnchors) : 0.0)
                             .thenComparing(t -> t.state.isTopSlab())
                             .thenComparing(SimTarget::world, BUILD_POS_ORDER));
                     String defaultCid = "str_" + bandTag(band) + "_" + coordTag(ck.x()) + "_" + coordTag(ck.z());
@@ -848,7 +1500,8 @@ public final class PhaseClusterScheduler {
                 }
             }
 
-            appendSupportOrdered(bandScheduled, placedSoFar, terrainGrounded, out);
+            appendSupportOrdered(bandScheduled, placedSoFar, terrainGrounded, Map.of(),
+                    target -> hasOverheadDeck ? outerChebyshevDist(target.world, centerX, centerZ) : 0, out);
         }
     }
 
@@ -921,10 +1574,30 @@ public final class PhaseClusterScheduler {
 
         // Schedule roof layer-by-layer (eaves-to-ridge) in 5x1x5 horizontal reach clusters so an upper roof
         // course never seals standing headroom or sightlines needed by an interior block of the course below.
+        // Compact ridge/dome cap layers (<= 32 blocks) stay in a single linear sweep cluster so perimeter tiles
+        // never close all 4 horizontal sightlines around interior hollow cap cells before they are placed.
+        int maxRoofY = byLayer.lastKey();
         for (Map.Entry<Integer, List<SimTarget>> layerEntry : byLayer.entrySet()) {
             int layerY = layerEntry.getKey();
+            List<SimTarget> layerItems = layerEntry.getValue();
+            if (layerY == maxRoofY && layerItems.size() <= 32) {
+                List<SimTarget> capSorted = new ArrayList<>(layerItems);
+                capSorted.sort(Comparator
+                        .comparing((SimTarget t) -> t.state.isTopSlab())
+                        .thenComparing(SimTarget::world, BUILD_POS_ORDER));
+                String capCid = "roof_cap_" + (layerY - minRoofY);
+                List<ScheduledTarget> capStage = new ArrayList<>(capSorted.size());
+                for (SimTarget t : capSorted) {
+                    String cid = explicitCluster.getOrDefault(t.world, capCid);
+                    StepContract sc = new StepContract(BuildPhase.ROOF, cid,
+                            deferByWorld.getOrDefault(t.world, false));
+                    capStage.add(new ScheduledTarget(t.index, t.local, t.world, t.state, sc));
+                }
+                appendSupportOrdered(capStage, placedSoFar, terrainGrounded, Map.of(), target -> target.world.z(), out);
+                continue;
+            }
             Map<SimPos, List<SimTarget>> clusters = new LinkedHashMap<>();
-            for (SimTarget t : layerEntry.getValue()) {
+            for (SimTarget t : layerItems) {
                 SimPos ck = new SimPos(
                         Math.floorDiv(t.local.x(), CLUSTER_SPAN_X),
                         layerY - minRoofY,
@@ -955,7 +1628,8 @@ public final class PhaseClusterScheduler {
                     layerStage.add(new ScheduledTarget(t.index, t.local, t.world, t.state, sc));
                 }
             }
-            appendSupportOrdered(layerStage, placedSoFar, terrainGrounded, out);
+            appendSupportOrdered(layerStage, placedSoFar, terrainGrounded, Map.of(),
+                    target -> eaveDist.getOrDefault(target.world, 99), out);
         }
     }
 
@@ -1022,7 +1696,8 @@ public final class PhaseClusterScheduler {
                 stage.add(new ScheduledTarget(t.index, t.local, t.world, t.state, sc));
             }
         }
-        appendSupportOrdered(stage, placedSoFar, terrainGrounded, recessDepth, out);
+        appendSupportOrdered(stage, placedSoFar, terrainGrounded, recessDepth,
+                target -> recessDepth.getOrDefault(target.world, 99), out);
     }
 
     private static int furnishingSubRank(SimBlockState s) {
@@ -1109,13 +1784,14 @@ public final class PhaseClusterScheduler {
                                              Set<SimPos> placedSoFar,
                                              Set<SimPos> terrainGrounded,
                                              List<ScheduledTarget> out) {
-        appendSupportOrdered(stage, placedSoFar, terrainGrounded, Map.of(), out);
+        appendSupportOrdered(stage, placedSoFar, terrainGrounded, Map.of(), target -> 0, out);
     }
 
     private static void appendSupportOrdered(List<ScheduledTarget> stage,
                                              Set<SimPos> placedSoFar,
                                              Set<SimPos> terrainGrounded,
                                              Map<SimPos, Integer> recessDepth,
+                                             ToIntFunction<ScheduledTarget> retreatTier,
                                              List<ScheduledTarget> out) {
         if (stage.isEmpty()) {
             return;
@@ -1157,9 +1833,14 @@ public final class PhaseClusterScheduler {
         }
 
         Map<String, List<Integer>> indicesByCluster = new LinkedHashMap<>();
+        Map<TourSlice, List<Integer>> indicesBySlice = new HashMap<>();
+        TourSlice[] slices = new TourSlice[candidates.size()];
         for (int i = 0; i < candidates.size(); i++) {
-            String cid = candidates.get(i).contract.clusterId();
+            ScheduledTarget target = candidates.get(i);
+            String cid = target.contract.clusterId();
             indicesByCluster.computeIfAbsent(cid != null ? cid : "", ignored -> new ArrayList<>()).add(i);
+            slices[i] = tourSlice(target, retreatTier.applyAsInt(target));
+            indicesBySlice.computeIfAbsent(slices[i], ignored -> new ArrayList<>()).add(i);
         }
         String currentCid = null;
 
@@ -1173,13 +1854,7 @@ public final class PhaseClusterScheduler {
                             continue;
                         }
                         ScheduledTarget st = candidates.get(idx);
-                        if (hasPlacedSupport(st, placedSoFar, externallyGrounded)
-                                && !(st.contract.phase() != BuildPhase.FURNISHING
-                                        && unemittedPositions.contains(st.world.below()))
-                                && !(st.contract.phase() == BuildPhase.ROOF
-                                        && hasUnemittedLowerNeighborIn3x3(st.world, unemittedPositions))
-                                && !hasUnemittedDeeperRecessNeighbor(st.world, recessDepth, unemittedPositions)
-                                && !wouldSealUnemittedNeighbor(st.world, unemittedPositions, placedSoFar)) {
+                        if (canEmit(st, placedSoFar, externallyGrounded, unemittedPositions, recessDepth)) {
                             chosenIdx = idx;
                             break;
                         }
@@ -1192,15 +1867,41 @@ public final class PhaseClusterScheduler {
                         continue;
                     }
                     ScheduledTarget st = candidates.get(i);
-                    if (hasPlacedSupport(st, placedSoFar, externallyGrounded)
-                            && !(st.contract.phase() != BuildPhase.FURNISHING
-                                    && unemittedPositions.contains(st.world.below()))
-                            && !(st.contract.phase() == BuildPhase.ROOF
-                                    && hasUnemittedLowerNeighborIn3x3(st.world, unemittedPositions))
-                            && !hasUnemittedDeeperRecessNeighbor(st.world, recessDepth, unemittedPositions)
-                            && !wouldSealUnemittedNeighbor(st.world, unemittedPositions, placedSoFar)) {
+                    if (canEmit(st, placedSoFar, externallyGrounded, unemittedPositions, recessDepth)) {
                         chosenIdx = i;
                         break;
+                    }
+                }
+            }
+            if (chosenIdx >= 0) {
+                List<Integer> slice = indicesBySlice.get(slices[chosenIdx]);
+                ScheduledTarget first = candidates.get(chosenIdx);
+                // The pier sweep retains access to individual below-grade excavation pockets.
+                boolean buriedPier = first.contract.phase() == BuildPhase.FOUNDATION_STAIRS && first.local.y() < 0;
+                boolean initialSlice = out.isEmpty();
+                SimPos cursor = initialSlice ? sliceCorner(candidates, slice) : out.get(out.size() - 1).world;
+                // A short scheduled hop usually shares the current reach envelope. When the
+                // sweep would make a longer hop, prefer work within the current neighborhood.
+                if (slice.size() > 1 && !buriedPier && (initialSlice || cursor.distSqr(first.world) > SHORT_HOP_SQR)) {
+                    double nearest = initialSlice ? Double.POSITIVE_INFINITY : CO_REACH_SEPARATION_SQR;
+                    int mostSupport = -1;
+                    for (int idx : slice) {
+                        if (emitted[idx]) {
+                            continue;
+                        }
+                        ScheduledTarget candidate = candidates.get(idx);
+                        double distance = cursor.distSqr(candidate.world);
+                        if (distance > nearest || !canEmit(candidate, placedSoFar, externallyGrounded,
+                                unemittedPositions, recessDepth)) {
+                            continue;
+                        }
+                        int support = countPlacedNeighbors(candidate.world, placedSoFar);
+                        if (distance < nearest || support > mostSupport || (support == mostSupport
+                                && BUILD_POS_ORDER.compare(candidate.world, candidates.get(chosenIdx).world) < 0)) {
+                            chosenIdx = idx;
+                            nearest = distance;
+                            mostSupport = support;
+                        }
                     }
                 }
             }
@@ -1211,7 +1912,7 @@ public final class PhaseClusterScheduler {
                         continue;
                     }
                     ScheduledTarget st = candidates.get(i);
-                    if (hasPlacedSupport(st, placedSoFar, externallyGrounded)) {
+                    if (hasPlacedSupport(st, placedSoFar, externallyGrounded, unemittedPositions)) {
                         chosenIdx = i;
                         break;
                     }
@@ -1244,6 +1945,46 @@ public final class PhaseClusterScheduler {
             out.add(upper);
             placedSoFar.add(upper.world);
         }
+    }
+
+    private record TourSlice(BuildPhase phase, String clusterId, int y, int furnishingRank, int retreatTier) {}
+
+    private static TourSlice tourSlice(ScheduledTarget target, int retreatTier) {
+        BuildPhase phase = target.contract.phase();
+        int rank = phase == BuildPhase.FURNISHING ? furnishingSubRank(target.state) : 0;
+        return new TourSlice(phase, target.contract.clusterId(), target.world.y(), rank, retreatTier);
+    }
+
+    private static SimPos sliceCorner(List<ScheduledTarget> candidates, List<Integer> slice) {
+        int minX = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        for (int idx : slice) {
+            SimPos pos = candidates.get(idx).world;
+            minX = Math.min(minX, pos.x());
+            minZ = Math.min(minZ, pos.z());
+        }
+        return new SimPos(minX, candidates.get(slice.get(0)).world.y(), minZ);
+    }
+
+    private static int countPlacedNeighbors(SimPos position, Set<SimPos> placedSoFar) {
+        int count = 0;
+        for (SimFace face : SimFace.values()) {
+            if (placedSoFar.contains(position.relative(face))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static boolean canEmit(ScheduledTarget target, Set<SimPos> placedSoFar,
+                                   Set<SimPos> externallyGrounded, Set<SimPos> unemittedPositions,
+                                   Map<SimPos, Integer> recessDepth) {
+        BuildPhase phase = target.contract.phase();
+        return hasPlacedSupport(target, placedSoFar, externallyGrounded, unemittedPositions)
+                && (phase == BuildPhase.FURNISHING || !unemittedPositions.contains(target.world.below()))
+                && (phase != BuildPhase.ROOF || !hasUnemittedLowerNeighborIn3x3(target.world, unemittedPositions))
+                && !hasUnemittedDeeperRecessNeighbor(target.world, recessDepth, unemittedPositions)
+                && !wouldSealUnemittedNeighbor(target.world, unemittedPositions, placedSoFar);
     }
 
     private static boolean hasUnemittedDeeperRecessNeighbor(SimPos pos,
@@ -1302,13 +2043,17 @@ public final class PhaseClusterScheduler {
 
     private static boolean hasPlacedSupport(ScheduledTarget st,
                                             Set<SimPos> placedSoFar,
-                                            Set<SimPos> externallyGrounded) {
-        if (st.state.isLight()) {
-            SimPos anchor = VoxelReach.requiredLightAttachment(st.world, st.state);
-            return placedSoFar.contains(anchor) || externallyGrounded.contains(st.world);
-        }
-        if (st.state.isPairedLower()) {
-            return placedSoFar.contains(st.world.below()) || externallyGrounded.contains(st.world);
+                                            Set<SimPos> externallyGrounded,
+                                            Set<SimPos> unemittedPositions) {
+        SimPos reqSup = VoxelReach.requiredSupportBlock(st.world, st.state);
+        if (reqSup != null) {
+            if (placedSoFar.contains(reqSup)) {
+                return true;
+            }
+            if (unemittedPositions.contains(reqSup)) {
+                return false;
+            }
+            return externallyGrounded.contains(st.world);
         }
         if (externallyGrounded.contains(st.world)) {
             return true;

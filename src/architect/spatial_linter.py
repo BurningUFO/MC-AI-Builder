@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field
+import gc
 from itertools import product
 from time import perf_counter
 from typing import Any, Mapping, Sequence
@@ -32,6 +33,12 @@ _NEIGHBOR_PACKED: tuple[tuple[int, int, int, int, int, int], ...] = (
     (-1, 0, -_DX, -_XZ_DX, 2, 0),  # West: cur[2..3] vs nb[0..1]
     (0, 1, _DZ, _XZ_DZ, 4, 6),     # South: cur[4..5] vs nb[6..7]
     (0, -1, -_DZ, -_XZ_DZ, 6, 4),  # North: cur[6..7] vs nb[4..5]
+)
+_BFS_DIRS: tuple[tuple[int, int, int], ...] = (
+    (_DX, 0, 2),
+    (-_DX, 2, 0),
+    (_DZ, 4, 6),
+    (-_DZ, 6, 4),
 )
 _XZ_NEIGHBOR_DELTAS: tuple[int, ...] = (_XZ_DX, -_XZ_DX, _XZ_DZ, -_XZ_DZ)
 _CARDINAL_XZ: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
@@ -364,6 +371,43 @@ class SpatialLinter:
         max_cantilever: int = DEFAULT_MAX_CANTILEVER,
         ground_y: int = 0,
     ) -> SpatialLintReport:
+        was_gc = gc.isenabled()
+        if was_gc:
+            gc.disable()
+        try:
+            return cls._lint_impl(
+                building,
+                terrain=terrain,
+                origin=origin,
+                mark=mark,
+                rotation=rotation,
+                landings=landings,
+                excavation=excavation,
+                sections=sections,
+                modules=modules,
+                max_cantilever=max_cantilever,
+                ground_y=ground_y,
+            )
+        finally:
+            if was_gc:
+                gc.enable()
+
+    @classmethod
+    def _lint_impl(
+        cls,
+        building: Building,
+        *,
+        terrain: Mapping[str, Any] | None = None,
+        origin: Sequence[int] | None = None,
+        mark: Sequence[int] | None = None,
+        rotation: int = 0,
+        landings: Sequence[Sequence[int]] | None = None,
+        excavation: Sequence[Any] | None = None,
+        sections: Sequence[Mapping[str, Any]] | None = None,
+        modules: Sequence[Mapping[str, Any]] | None = None,
+        max_cantilever: int = DEFAULT_MAX_CANTILEVER,
+        ground_y: int = 0,
+    ) -> SpatialLintReport:
         t0 = perf_counter()
         blocks = building.blocks
         if not blocks:
@@ -379,21 +423,22 @@ class SpatialLinter:
         # Keyed by packed int k = ((x+512)<<20) | ((z+512)<<10) | (y+512); xz_k = k >> 10
         kind_by_k: dict[int, int] = {}
         blocking_k: set[int] = set()
-        roof_k: set[int] = set()
+        shingle_k: set[int] = set()
         walkable_candidates: list[tuple[int, int, tuple[int, ...]]] = []
         doors_raw: list[tuple[Position, int, str, dict[str, str]]] = []
         gravity_positions: list[tuple[Position, int, str]] = []
         bottom_stairs: list[tuple[Position, int, str, dict[str, str]]] = []
         col_ys: dict[int, list[int]] = {}
 
-        min_x = min_z = 10**9
+        min_x = min_y = min_z = 10**9
         max_x = max_z = -(10**9)
 
         simple_cache = _SIMPLE_ID_CACHE
         simple_get = simple_cache.get
+        props_get = _PROPS_CACHE.get
         col_ys_get = col_ys.get
         blocking_add = blocking_k.add
-        roof_add = roof_k.add
+        shingle_add = shingle_k.add
         walk_append = walkable_candidates.append
 
         # Single fast linear pass over all blocks
@@ -403,6 +448,8 @@ class SpatialLinter:
                 min_x = x
             if x > max_x:
                 max_x = x
+            if y < min_y:
+                min_y = y
             if z < min_z:
                 min_z = z
             if z > max_z:
@@ -419,7 +466,7 @@ class SpatialLinter:
             st = blk.state
             bid = st.block_id
             raw_pr = st.properties
-            meta = simple_get(bid) if not raw_pr else None
+            meta = simple_get(bid) if not raw_pr else props_get((bid, raw_pr))
             if meta is None:
                 meta = _classify_fast(bid, raw_pr)
 
@@ -427,12 +474,7 @@ class SpatialLinter:
             kind_by_k[k] = kind
 
             if is_shingle:
-                roof_add(k)
-            elif has_roof_boxes and y >= min_roof_y:
-                for rx0, rx1, ry0, rz0, rz1 in roof_boxes:
-                    if y >= ry0 and rx0 <= x <= rx1 and rz0 <= z <= rz1:
-                        roof_add(k)
-                        break
+                shingle_add(k)
 
             if kind > _K_PASSABLE:
                 blocking_add(k)
@@ -444,6 +486,22 @@ class SpatialLinter:
                         gravity_positions.append((pos, k, bid))
                 elif kind == _K_DOOR:
                     doors_raw.append((pos, k, bid, props))
+
+        def is_roof_k(pk: int) -> bool:
+            if pk in shingle_k:
+                return True
+            if not has_roof_boxes:
+                return False
+            py = (pk & 0x3FF) - 512
+            if py < min_roof_y:
+                return False
+            px = ((pk >> 20) & 0x3FF) - 512
+            pz = ((pk >> 10) & 0x3FF) - 512
+            for rx0, rx1, ry0, rz0, rz1 in roof_boxes:
+                if py >= ry0 and rx0 <= px <= rx1 and rz0 <= pz <= rz1:
+                    shingle_add(pk)
+                    return True
+            return False
 
         # 1. Door pairing & support validation
         valid_door_k: set[int] = set()
@@ -540,6 +598,7 @@ class SpatialLinter:
 
         # 3. Build walkable surface graph (keyed by packed integer k)
         surfaces: dict[int, tuple[int, ...]] = {}
+        flat_h: dict[int, int] = {}
         full_height_cache: dict[int, tuple[int, ...]] = {}
         surf_xz_get = surf_xz.get
 
@@ -554,6 +613,14 @@ class SpatialLinter:
                     continue
             if rel is _FULL_REL:
                 h = 2 * y + 2
+                flat_h[k] = h
+                edges = full_height_cache.get(h)
+                if edges is None:
+                    edges = (h, h, h, h, h, h, h, h)
+                    full_height_cache[h] = edges
+            elif rel is _SLAB_BOT_REL:
+                h = 2 * y + 1
+                flat_h[k] = h
                 edges = full_height_cache.get(h)
                 if edges is None:
                     edges = (h, h, h, h, h, h, h, h)
@@ -594,6 +661,7 @@ class SpatialLinter:
                 if gk in kind_by_k or (gk + 1) in blocking_k or (gk + 2) in blocking_k:
                     continue
                 h = 2 * ly + 2
+                flat_h[gk] = h
                 edges = full_height_cache.get(h)
                 if edges is None:
                     edges = (h, h, h, h, h, h, h, h)
@@ -614,6 +682,7 @@ class SpatialLinter:
                     if gk in kind_by_k:
                         continue
                     if (gk + 1) not in blocking_k and (gk + 2) not in blocking_k:
+                        flat_h[gk] = h
                         surfaces[gk] = edges
                         if is_edge_x or z <= min_z - 1 or z >= max_z + 1:
                             exterior_seeds.append(gk)
@@ -623,7 +692,7 @@ class SpatialLinter:
         bottom_stair_k: dict[int, dict[str, str]] = {k: props for _, k, _, props in bottom_stairs}
 
         for pos, k, bid, props in bottom_stairs:
-            if k in roof_k:
+            if is_roof_k(k):
                 continue
             facing = props.get("facing", "north")
             if facing not in DIRECTIONS:
@@ -669,9 +738,9 @@ class SpatialLinter:
                     blocker_id = blocker.state.block_id if blocker is not None else "terrain"
                     is_roof_attic_cap = (
                         dy >= 2
-                        and chk_k in roof_k
+                        and is_roof_k(chk_k)
                         and flight_exit_k not in surfaces
-                        and (flight_exit_k + 2) in roof_k
+                        and is_roof_k(flight_exit_k + 2)
                     )
                     if dy == 3 and up_k in surfaces:
                         blocked_stair_transitions.add((k, up_k))
@@ -796,48 +865,122 @@ class SpatialLinter:
             bfs_seeds.extend(exterior_seeds)
 
         visited: set[int] = set(bfs_seeds)
-        queue: deque[int] = deque(bfs_seeds)
+        remaining_surf: set[int] = set(surfaces)
+        remaining_surf.difference_update(visited)
+        rem_remove = remaining_surf.remove
         surf_get = surfaces.get
         vis_add = visited.add
-        q_append = queue.append
-        q_pop = queue.popleft
+        bfs_stack: list[int] = list(visited)
+        bfs_push = bfs_stack.append
+        bfs_pop = bfs_stack.pop
 
         if not blocked_stair_transitions:
-            while queue:
-                ck = q_pop()
-                cur_edges = surfaces[ck]
-                for _, _, d_3d, _, c_idx, n_idx in _NEIGHBOR_PACKED:
-                    c_lo, c_hi = cur_edges[c_idx], cur_edges[c_idx + 1]
-                    base_nk = ck + d_3d
-                    for nk in (base_nk, base_nk + 1, base_nk - 1):
-                        if nk not in visited:
-                            nb_edges = surf_get(nk)
-                            if nb_edges is not None and c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
+            flat_get = flat_h.get
+            d_pos_x, d_neg_x, d_pos_z, d_neg_z = _DX, -_DX, _DZ, -_DZ
+            flat_deltas = (d_pos_x, d_neg_x, d_pos_z, d_neg_z)
+            while bfs_stack:
+                ck = bfs_pop()
+                ch = flat_get(ck)
+                if ch is not None:
+                    for d_3d in flat_deltas:
+                        base_nk = ck + d_3d
+                        nk = base_nk
+                        if nk in remaining_surf:
+                            nh = flat_get(nk)
+                            if nh is not None:
+                                if -1 <= ch - nh <= 1:
+                                    rem_remove(nk)
+                                    vis_add(nk)
+                                    bfs_push(nk)
+                            else:
+                                nb_edges = surfaces[nk]
+                                n_idx = 2 if d_3d == d_pos_x else (0 if d_3d == d_neg_x else (6 if d_3d == d_pos_z else 4))
+                                if ch - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - ch <= 1:
+                                    rem_remove(nk)
+                                    vis_add(nk)
+                                    bfs_push(nk)
+                        nk = base_nk + 1
+                        if nk in remaining_surf:
+                            nh = flat_get(nk)
+                            if nh is not None:
+                                if -1 <= ch - nh <= 1:
+                                    rem_remove(nk)
+                                    vis_add(nk)
+                                    bfs_push(nk)
+                            else:
+                                nb_edges = surfaces[nk]
+                                n_idx = 2 if d_3d == d_pos_x else (0 if d_3d == d_neg_x else (6 if d_3d == d_pos_z else 4))
+                                if ch - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - ch <= 1:
+                                    rem_remove(nk)
+                                    vis_add(nk)
+                                    bfs_push(nk)
+                        nk = base_nk - 1
+                        if nk in remaining_surf:
+                            nh = flat_get(nk)
+                            if nh is not None:
+                                if -1 <= ch - nh <= 1:
+                                    rem_remove(nk)
+                                    vis_add(nk)
+                                    bfs_push(nk)
+                            else:
+                                nb_edges = surfaces[nk]
+                                n_idx = 2 if d_3d == d_pos_x else (0 if d_3d == d_neg_x else (6 if d_3d == d_pos_z else 4))
+                                if ch - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - ch <= 1:
+                                    rem_remove(nk)
+                                    vis_add(nk)
+                                    bfs_push(nk)
+                else:
+                    cur_edges = surfaces[ck]
+                    for d_3d, c_idx, n_idx in _BFS_DIRS:
+                        c_lo = cur_edges[c_idx]
+                        c_hi = cur_edges[c_idx + 1]
+                        base_nk = ck + d_3d
+                        nk = base_nk
+                        if nk in remaining_surf:
+                            nb_edges = surfaces[nk]
+                            if c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
+                                rem_remove(nk)
                                 vis_add(nk)
-                                q_append(nk)
+                                bfs_push(nk)
+                        nk = base_nk + 1
+                        if nk in remaining_surf:
+                            nb_edges = surfaces[nk]
+                            if c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
+                                rem_remove(nk)
+                                vis_add(nk)
+                                bfs_push(nk)
+                        nk = base_nk - 1
+                        if nk in remaining_surf:
+                            nb_edges = surfaces[nk]
+                            if c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
+                                rem_remove(nk)
+                                vis_add(nk)
+                                bfs_push(nk)
         else:
-            while queue:
-                ck = q_pop()
+            while bfs_stack:
+                ck = bfs_pop()
                 cur_edges = surfaces[ck]
-                for _, _, d_3d, _, c_idx, n_idx in _NEIGHBOR_PACKED:
-                    c_lo, c_hi = cur_edges[c_idx], cur_edges[c_idx + 1]
+                for d_3d, c_idx, n_idx in _BFS_DIRS:
+                    c_lo = cur_edges[c_idx]
+                    c_hi = cur_edges[c_idx + 1]
                     base_nk = ck + d_3d
                     for nk in (base_nk, base_nk + 1, base_nk - 1):
-                        if nk not in visited and (ck, nk) not in blocked_stair_transitions:
-                            nb_edges = surf_get(nk)
-                            if nb_edges is not None and c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
+                        if nk in remaining_surf and (ck, nk) not in blocked_stair_transitions:
+                            nb_edges = surfaces[nk]
+                            if c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
+                                rem_remove(nk)
                                 vis_add(nk)
-                                q_append(nk)
+                                bfs_push(nk)
 
         def find_frontier_step_gaps(target_set: set[int] | None = None) -> list[tuple[Position, Position, int, int, int]]:
             gaps: list[tuple[Position, Position, int, int, int]] = []
             for uk in visited:
                 u_edges = surfaces[uk]
-                for _, _, d_3d, _, c_idx, n_idx in _NEIGHBOR_PACKED:
+                for d_3d, c_idx, n_idx in _BFS_DIRS:
                     u_lo, u_hi = u_edges[c_idx], u_edges[c_idx + 1]
                     base_vk = uk + d_3d
                     for vk in (base_vk, base_vk + 1, base_vk - 1, base_vk + 2, base_vk - 2):
-                        if vk in visited or vk in roof_k:
+                        if vk in visited or is_roof_k(vk):
                             continue
                         if target_set is not None and vk not in target_set:
                             continue
@@ -889,36 +1032,32 @@ class SpatialLinter:
                     )
 
         # 7. Enclosed / Upper-floor room reachability (sealed_room & isolated_floor)
-        unvisited_floors = [
-            k for k in surfaces
-            if k not in visited and k in kind_by_k and k not in roof_k
-        ]
-        if unvisited_floors:
-            comp_seen: set[int] = set()
-            base_floor_y = min(
-                ((k & 0x3FF) - 512 for k in surfaces if k in kind_by_k and k not in roof_k),
-                default=ground_y,
-            )
-            for seed_k in unvisited_floors:
-                if seed_k in comp_seen:
-                    continue
+        unvisited_set = {
+            k for k in remaining_surf
+            if k in kind_by_k and not is_roof_k(k)
+        }
+        if unvisited_set:
+            base_floor_y = min_y if min_y < 10**8 else ground_y
+            unv_remove = unvisited_set.remove
+            while unvisited_set:
+                seed_k = unvisited_set.pop()
                 comp: set[int] = {seed_k}
-                cq: deque[int] = deque([seed_k])
-                comp_seen.add(seed_k)
-                while cq:
-                    ck = cq.popleft()
+                c_stack: list[int] = [seed_k]
+                c_push = c_stack.append
+                c_pop = c_stack.pop
+                while c_stack:
+                    ck = c_pop()
                     cur_edges = surfaces[ck]
-                    for _, _, d_3d, _, c_idx, n_idx in _NEIGHBOR_PACKED:
+                    for d_3d, c_idx, n_idx in _BFS_DIRS:
                         c_lo, c_hi = cur_edges[c_idx], cur_edges[c_idx + 1]
                         base_nk = ck + d_3d
                         for nk in (base_nk, base_nk + 1, base_nk - 1):
-                            if nk in comp_seen or nk in visited or nk not in kind_by_k or nk in roof_k:
-                                continue
-                            nb_edges = surf_get(nk)
-                            if nb_edges is not None and c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
-                                comp_seen.add(nk)
-                                comp.add(nk)
-                                cq.append(nk)
+                            if nk in unvisited_set:
+                                nb_edges = surfaces[nk]
+                                if c_lo - nb_edges[n_idx + 1] <= 1 and nb_edges[n_idx] - c_hi <= 1:
+                                    unv_remove(nk)
+                                    comp.add(nk)
+                                    c_push(nk)
 
                 if len(comp) < 4:
                     continue
@@ -931,12 +1070,17 @@ class SpatialLinter:
                 pts.sort()
                 sheltered = 0
                 for sx, sy, sz in pts[:16]:
-                    col = col_ys_get(((sx + 512) << 10) | (sz + 512)) or ()
-                    if any(sy + 3 <= cy <= sy + 14 for cy in col):
-                        sheltered += 1
+                    col = col_ys_get(((sx + 512) << 10) | (sz + 512))
+                    if col is not None:
+                        lo_y, hi_y = sy + 3, sy + 14
+                        for cy in col:
+                            if lo_y <= cy <= hi_y:
+                                sheltered += 1
+                                break
                 comp_min_y = min(p[1] for p in pts)
-                is_upper_floor = comp_min_y >= base_floor_y + 2
-                is_enclosed_room = sheltered * 2 >= min(len(pts), 16)
+                sample_n = min(len(pts), 16)
+                is_enclosed_room = sheltered * 2 >= sample_n
+                is_upper_floor = comp_min_y >= base_floor_y + 2 and sheltered * 3 >= sample_n
                 if not is_enclosed_room and not is_upper_floor:
                     comp_pts_set = set(pts)
                     walled = 0
@@ -947,8 +1091,11 @@ class SpatialLinter:
                                 perimeter += 1
                                 if not is_clear_k(_pack(sx + dx, sy + 1, sz + dz), sy + 1):
                                     walled += 1
-                    if perimeter > 0 and walled / perimeter >= 0.75:
+                    wall_ratio = (walled / perimeter) if perimeter > 0 else 0.0
+                    if wall_ratio >= 0.75:
                         is_enclosed_room = True
+                    if comp_min_y >= base_floor_y + 2 and wall_ratio >= 0.35:
+                        is_upper_floor = True
 
                 if not is_enclosed_room and not is_upper_floor:
                     continue
@@ -1078,48 +1225,52 @@ class SpatialLinter:
                     )
                 )
 
-        if supported_cols and max_cantilever >= 0:
+        if supported_cols and max_cantilever >= 0 and len(supported_cols) < len(col_ys):
             col_dist: dict[int, int] = {col: 0 for col in supported_cols}
             cq2: deque[int] = deque(supported_cols)
+            max_span = 0
             while cq2:
                 cxz = cq2.popleft()
-                d = col_dist[cxz]
+                nd = col_dist[cxz] + 1
                 for d_xz in _XZ_NEIGHBOR_DELTAS:
                     nxz = cxz + d_xz
                     if nxz in col_ys and nxz not in col_dist:
-                        col_dist[nxz] = d + 1
+                        col_dist[nxz] = nd
+                        if nd > max_span:
+                            max_span = nd
                         cq2.append(nxz)
 
-            sup_by_z: dict[int, tuple[int, int]] = {}
-            sup_by_x: dict[int, tuple[int, int]] = {}
-            for sxz in supported_cols:
-                sx = sxz >> 10
-                sz = sxz & 0x3FF
-                cur_z = sup_by_z.get(sz)
-                sup_by_z[sz] = (sx, sx) if cur_z is None else (min(cur_z[0], sx), max(cur_z[1], sx))
-                cur_x = sup_by_x.get(sx)
-                sup_by_x[sx] = (sz, sz) if cur_x is None else (min(cur_x[0], sz), max(cur_x[1], sz))
-
             overhang_cols = []
-            for cxz, span in col_dist.items():
-                if span <= max_cantilever:
-                    continue
-                cx = cxz >> 10
-                cz = cxz & 0x3FF
-                bridged = False
-                for z_chk in (cz, cz - 1, cz + 1):
-                    zr = sup_by_z.get(z_chk)
-                    if zr is not None and zr[0] < cx < zr[1]:
-                        bridged = True
-                        break
-                if not bridged:
-                    for x_chk in (cx, cx - 1, cx + 1):
-                        xr = sup_by_x.get(x_chk)
-                        if xr is not None and xr[0] < cz < xr[1]:
+            if max_span > max_cantilever:
+                sup_by_z: dict[int, tuple[int, int]] = {}
+                sup_by_x: dict[int, tuple[int, int]] = {}
+                for sxz in supported_cols:
+                    sx = sxz >> 10
+                    sz = sxz & 0x3FF
+                    cur_z = sup_by_z.get(sz)
+                    sup_by_z[sz] = (sx, sx) if cur_z is None else (min(cur_z[0], sx), max(cur_z[1], sx))
+                    cur_x = sup_by_x.get(sx)
+                    sup_by_x[sx] = (sz, sz) if cur_x is None else (min(cur_x[0], sz), max(cur_x[1], sz))
+
+                for cxz, span in col_dist.items():
+                    if span <= max_cantilever:
+                        continue
+                    cx = cxz >> 10
+                    cz = cxz & 0x3FF
+                    bridged = False
+                    for z_chk in (cz, cz - 1, cz + 1):
+                        zr = sup_by_z.get(z_chk)
+                        if zr is not None and zr[0] < cx < zr[1]:
                             bridged = True
                             break
-                if not bridged:
-                    overhang_cols.append((span, cxz))
+                    if not bridged:
+                        for x_chk in (cx, cx - 1, cx + 1):
+                            xr = sup_by_x.get(x_chk)
+                            if xr is not None and xr[0] < cz < xr[1]:
+                                bridged = True
+                                break
+                    if not bridged:
+                        overhang_cols.append((span, cxz))
 
             if overhang_cols:
                 overhang_cols.sort(reverse=True)

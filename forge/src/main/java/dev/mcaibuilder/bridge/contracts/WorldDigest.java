@@ -152,8 +152,34 @@ public record WorldDigest(
             boolean warehouseApproved,
             Map<String, Integer> stockedTotals,
             Map<String, Integer> missingTotals,
-            List<String> deferrableShortages
+            List<String> deferrableShortages,
+            String scanScope,
+            boolean includesSiteArea,
+            boolean loadedChunksOnly,
+            List<Integer> scanCenter
     ) {
+        public InventoryDigest(
+                int scanRadius,
+                int containers,
+                boolean warehouseApproved,
+                Map<String, Integer> stockedTotals,
+                Map<String, Integer> missingTotals,
+                List<String> deferrableShortages
+        ) {
+            this(
+                    scanRadius,
+                    containers,
+                    warehouseApproved,
+                    stockedTotals,
+                    missingTotals,
+                    deferrableShortages,
+                    warehouseApproved ? "authorized_supply_and_site" : "nearby_radius",
+                    warehouseApproved,
+                    true,
+                    null
+            );
+        }
+
         public InventoryDigest {
             if (scanRadius < 1 || containers < 0) {
                 throw ContractWire.invalid("Invalid scan_radius or containers count");
@@ -167,6 +193,17 @@ public record WorldDigest(
                 }
             }
             deferrableShortages = List.copyOf(sorted);
+            if (scanScope == null || scanScope.isBlank()) {
+                scanScope = warehouseApproved ? "authorized_supply_and_site" : "nearby_radius";
+            } else {
+                scanScope = ContractWire.requireSafeToken(scanScope, "scan_scope");
+            }
+            if (scanCenter != null) {
+                if (scanCenter.size() != 3 || scanCenter.stream().anyMatch(v -> v == null)) {
+                    throw ContractWire.invalid("scan_center must contain 3 integers when present");
+                }
+                scanCenter = List.copyOf(scanCenter);
+            }
         }
 
         public JsonObject toJson() {
@@ -179,6 +216,16 @@ public record WorldDigest(
             JsonArray deferrable = new JsonArray();
             deferrableShortages.forEach(deferrable::add);
             out.add("deferrable_shortages", deferrable);
+            out.addProperty("scan_scope", scanScope);
+            out.addProperty("includes_site_area", includesSiteArea);
+            out.addProperty("loaded_chunks_only", loadedChunksOnly);
+            if (scanCenter == null) {
+                out.add("scan_center", JsonNull.INSTANCE);
+            } else {
+                JsonArray center = new JsonArray(3);
+                scanCenter.forEach(center::add);
+                out.add("scan_center", center);
+            }
             return out;
         }
 
@@ -196,7 +243,37 @@ public record WorldDigest(
                             ContractWire.requireString(item, "deferrable_shortage", 64), "deferrable_shortage"));
                 }
             }
-            return new InventoryDigest(radius, containers, approved, stocked, missing, List.copyOf(deferrable));
+            String scope = ContractWire.optionalSafeToken(data, "scan_scope");
+            if (scope == null) {
+                scope = approved ? "authorized_supply_and_site" : "nearby_radius";
+            }
+            boolean includesSite = ContractWire.optionalBoolean(data, "includes_site_area", approved);
+            boolean loadedOnly = ContractWire.optionalBoolean(data, "loaded_chunks_only", true);
+            List<Integer> center = null;
+            JsonElement centerEl = data.get("scan_center");
+            if (centerEl != null && !centerEl.isJsonNull()) {
+                JsonArray arr = ContractWire.requireArray(centerEl, "scan_center");
+                if (arr.size() != 3) {
+                    throw ContractWire.invalid("scan_center must have 3 elements");
+                }
+                center = List.of(
+                        ContractWire.requireInt(arr.get(0), "scan_center[0]"),
+                        ContractWire.requireInt(arr.get(1), "scan_center[1]"),
+                        ContractWire.requireInt(arr.get(2), "scan_center[2]")
+                );
+            }
+            return new InventoryDigest(
+                    radius,
+                    containers,
+                    approved,
+                    stocked,
+                    missing,
+                    List.copyOf(deferrable),
+                    scope,
+                    includesSite,
+                    loadedOnly,
+                    center
+            );
         }
     }
 

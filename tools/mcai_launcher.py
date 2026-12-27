@@ -23,6 +23,7 @@ from src.architect.codex_budget import (
 from src.architect.codex_provider import DEFAULT_EFFORT, DEFAULT_MODEL
 from src.architect.codex_sdk import builder_codex_home
 from src.architect.diagnostics import diagnose
+from src.architect.gemini_provider import DEFAULT_GEMINI_DEEP_MODEL, DEFAULT_GEMINI_FAST_MODEL, GeminiProvider
 from src.construction.client import BridgeClient, BridgeError
 from src.core.building import write_json
 from tools.m1_client import BRIDGE_JAR, PLAYERS_HASH, PLAYERS_JAR, ROOT, TEST_ROOT, launch_client
@@ -35,6 +36,7 @@ PYTHON = Path(sys.executable).with_name("python.exe")
 SETUP = HOME / "settings.json"
 DEFAULT_BLENDER = ROOT / "tools" / "blender" / "blender.exe"
 INPUT_LABELS = {"java": "Java 17 JDK 文件夹", "instance": "Minecraft Forge 版本文件夹", "blender": "blender.exe（可选）"}
+BRAIN_PROVIDERS = ("auto", "gemini", "codex")
 ACTIONS = {"start", "stop_agent", "exit_game", "login", "new_task_budget", "close"}
 
 
@@ -310,9 +312,32 @@ class Launcher:
                                     stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
                                     env={**os.environ, "CODEX_HOME": str(builder_codex_home())})
 
+    def brain_provider(self):
+        value = self.settings.get("brain_provider", "auto")
+        return value if value in BRAIN_PROVIDERS else "auto"
+
+    def _gemini_ready(self):
+        return GeminiProvider.agy_available() or bool(
+            (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        )
+
     def check_login(self, login=False):
         if self.auth:
             return
+        brain = self.brain_provider()
+        if not login and brain in ("gemini", "auto"):
+            if GeminiProvider.agy_available():
+                self.login_ok = True
+                self.login_status = "Gemini (AGY) 已就绪"
+                return
+            if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip():
+                self.login_ok = True
+                self.login_status = "Gemini API 已就绪"
+                return
+            if brain == "gemini":
+                self.login_ok = False
+                self.login_status = "未检测到 agy 或 GEMINI_API_KEY，请运行 agy login 或切换至 Codex"
+                return
         self.login_ok = False
         self.login_status = "浏览器中完成 ChatGPT 登录" if login else "正在核对 ChatGPT 登录"
         self.auth = self.spawn(["tools.codex_sdk_probe", "login" if login else "status"], "chatgpt-check.log")
@@ -406,6 +431,12 @@ class Launcher:
         copied_world = (self.game_dir / MARKER).is_file()
         share = self.settings.get("share_observations") is True and copied_world
         planning = self.settings.get("parallel_planning", True) is True
+        brain = self.brain_provider()
+        gemini_args = []
+        if fast_model := str(self.settings.get("gemini_fast_model") or "").strip():
+            gemini_args.extend(["--gemini-fast-model", fast_model])
+        if deep_model := str(self.settings.get("gemini_deep_model") or "").strip():
+            gemini_args.extend(["--gemini-deep-model", deep_model])
         self.agent_start_poll = runtime_polls
         self.budget = task_budget_log(self.home)
         self.stop_agent.unlink(missing_ok=True)
@@ -413,9 +444,10 @@ class Launcher:
             "src.architect", "--config", str(self.game_dir / "config" / "mcaibuilder-architect.json"),
             "--instance", str(self.environ["instance"]),
             *(["--blender", str(self.environ["blender"])] if self.environ.get("blender") else []),
-            "--provider", "codex", "--timeout", "50", "--codex-model", DEFAULT_MODEL,
+            "--provider", brain, "--timeout", "50", "--codex-model", DEFAULT_MODEL,
             "--codex-effort", DEFAULT_EFFORT, "--codex-max-turns", str(MAX_TURNS),
             "--codex-max-tokens", str(MAX_TOKENS), "--codex-budget-log", str(self.budget),
+            *gemini_args,
             "--stop-file", str(self.stop_agent),
             *(["--share-observations"] if share else []),
             *(["--no-planning"] if not planning else []),
@@ -456,8 +488,15 @@ class Launcher:
                 self.auth.terminate()
             elif code is not None:
                 self.auth = None
-                self.login_ok = code == 0
-                self.login_status = "ChatGPT 已登录" if self.login_ok else "登录检查失败，可重试或点击「ChatGPT 登录」"
+                if code == 0:
+                    self.login_ok = True
+                    self.login_status = "ChatGPT 已登录"
+                elif self.brain_provider() == "auto" and self._gemini_ready():
+                    self.login_ok = True
+                    self.login_status = "Gemini (AGY) 已就绪（ChatGPT 未登录，自动使用 Gemini）"
+                else:
+                    self.login_ok = False
+                    self.login_status = "登录检查失败，可重试或点击「ChatGPT 登录」"
         if self.agent and (code := self.agent.poll()) is not None:
             if self.want_agent and (code != 0 or not self.stop_agent.is_file()):
                 self.last_error = f"Architect Runtime 已退出（{code}）。详情见 agent.log。"
@@ -584,8 +623,19 @@ def window(app):
     frame = ttk.Frame(root, padding=20)
     frame.pack(expand=True, fill="both")
     ttk.Label(frame, text="MC AI Builder", font=("Segoe UI", 20, "bold")).pack(anchor="w")
-    model_label = f"Codex · {DEFAULT_MODEL} · {DEFAULT_EFFORT} · ChatGPT 登录"
-    ttk.Label(frame, text=model_label).pack(anchor="w", pady=(4, 14))
+
+    def format_model_label():
+        brain = app.brain_provider()
+        fast = app.settings.get("gemini_fast_model") or DEFAULT_GEMINI_FAST_MODEL
+        deep = app.settings.get("gemini_deep_model") or DEFAULT_GEMINI_DEEP_MODEL
+        if brain == "gemini":
+            return f"Gemini · {fast} / {deep} · AGY"
+        if brain == "auto":
+            return f"双脑自动容灾 (Auto) · Gemini ({fast} / {deep}) + Codex ({DEFAULT_MODEL})"
+        return f"Codex · {DEFAULT_MODEL} · {DEFAULT_EFFORT} · ChatGPT 登录"
+
+    model_label_var = tk.StringVar(value=format_model_label())
+    ttk.Label(frame, textvariable=model_label_var).pack(anchor="w", pady=(4, 14))
     world, authorization, status, execution, login, usage, detail = (tk.StringVar() for _ in range(7))
     for item in (world, status, authorization, execution, login, usage, detail):
         ttk.Label(frame, textvariable=item, wraplength=550).pack(anchor="w", pady=3)
@@ -633,30 +683,37 @@ def window(app):
                 if result:
                     fields[key].set(result)
             ttk.Button(dialog, text="选择…", command=browse).grid(row=index, column=2, padx=8)
+        ttk.Label(dialog, text="AI 大脑引擎").grid(row=3, column=0, sticky="w", padx=8, pady=8)
+        brain_provider = tk.StringVar(value=app.brain_provider())
+        ttk.Combobox(dialog, textvariable=brain_provider, state="readonly", values=BRAIN_PROVIDERS, width=40).grid(
+            row=3, column=1, sticky="w", pady=8)
+
         survival = tk.BooleanVar(value=app.settings.get("survival", False))
         ttk.Checkbutton(dialog, text="下次启动使用独立的生存供料练习世界", variable=survival).grid(
-            row=3, column=0, columnspan=3, sticky="w", padx=8, pady=8)
+            row=4, column=0, columnspan=3, sticky="w", padx=8, pady=8)
 
         share_observations = tk.BooleanVar(value=app.settings.get("share_observations") is True)
-        ttk.Checkbutton(dialog, text="允许副本中的主动观察与视觉监管将 NPC 图像发送给 Codex",
-                        variable=share_observations).grid(row=4, column=0, columnspan=3, sticky="w", padx=8, pady=8)
+        ttk.Checkbutton(dialog, text="允许副本中的主动观察与视觉监管将 NPC 图像发送给模型",
+                        variable=share_observations).grid(row=5, column=0, columnspan=3, sticky="w", padx=8, pady=8)
         parallel_planning = tk.BooleanVar(value=app.settings.get("parallel_planning", True) is True)
-        ttk.Checkbutton(dialog, text="由 Codex 管理已批准的施工任务", variable=parallel_planning).grid(
-            row=5, column=0, columnspan=3, sticky="w", padx=8, pady=8)
+        ttk.Checkbutton(dialog, text="由 AI 模型管理已批准的施工任务", variable=parallel_planning).grid(
+            row=6, column=0, columnspan=3, sticky="w", padx=8, pady=8)
 
         def save():
             values = {**app.settings, **{key: field.get().strip() for key, field in fields.items()}}
+            values["brain_provider"] = brain_provider.get()
             values["survival"] = survival.get()
             values["share_observations"] = share_observations.get()
             values["parallel_planning"] = parallel_planning.get()
             try:
                 write_json(SETUP, values)
                 app.settings = values
+                model_label_var.set(format_model_label())
             except OSError as error:
                 detail.set(str(error))
                 return
             dialog.destroy()
-        ttk.Button(dialog, text="保存", command=save).grid(row=6, column=2, padx=8, pady=8)
+        ttk.Button(dialog, text="保存", command=save).grid(row=7, column=2, padx=8, pady=8)
 
     button(shortcuts, "最新预览", previews)
     button(shortcuts, "Agent / 启动日志", lambda: open_local(app.home))

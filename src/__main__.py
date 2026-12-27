@@ -25,7 +25,14 @@ from src.generators.grain_tower import (
 )
 from src.generators.medieval import generate_house
 from src.assets.projects import valid_name
-from src.core.building import Building, write_json
+from src.buildability_audit import audit_project, write_audit_report
+from src.core.building import Block, BlockState, Building, write_json
+from src.exporters import (
+    read_sponge_schem,
+    read_structure_nbt,
+    write_sponge_schem,
+    write_structure_nbt,
+)
 from src.design import (
     ARTIFACTS, RENDER_RUN, SOURCE, VIEWS, compare_blueprints, create_project, digest, image_selection,
     input_hashes, project_design, read_groups, read_json, restore, snapshot, stage_settings, write_groups,
@@ -564,8 +571,113 @@ def parser() -> argparse.ArgumentParser:
     walk.add_argument("--via", nargs=3, type=int, action="append", default=[], metavar="N")
     walk.add_argument("--to", dest="end", nargs=3, type=int, required=True, metavar="N")
     walk.add_argument("--out", type=Path, help="write the result and route coordinates as JSON")
+    exp = commands.add_parser("export", help="export a generated building to vanilla .nbt or Sponge .schem")
+    exp.add_argument("project", type=Path, help="project directory or building.json file")
+    exp.add_argument("--format", choices=("nbt", "schem"), default="schem")
+    exp.add_argument("--schem-version", type=int, choices=(2, 3), default=2)
+    exp.add_argument("--include-air", action="store_true", help="include explicit air blocks in Structure .nbt")
+    exp.add_argument("--verify-roundtrip", action="store_true", help="read back and verify lossless block equality")
+    exp.add_argument("--out", type=Path, required=True, help="destination .nbt or .schem file")
+    aud = commands.add_parser("audit", help="run SpatialLinter, doorway circulation and survival logistics audit")
+    aud.add_argument("project", type=Path, help="project directory or building.json file")
+    aud.add_argument("--ground-y", type=int, default=None, help="override perimeter flat ground Y")
+    aud.add_argument("--out", type=Path, default=None, help="optional output JSON report path")
+    aud.add_argument("--markdown", type=Path, default=None, help="optional output Markdown scorecard path")
+    aud.add_argument("--simulate", action="store_true", help="also run headless Java CpuConstructionSimulator verification")
+    aud.add_argument("--strict", action="store_true", help="return non-zero exit code when audit fails")
+    imp = commands.add_parser("import-plan", help="import external .json/.nbt/.schem blueprint into a Plan Contract v2 survival bundle")
+    imp.add_argument("source", type=Path, help="path to .json, .nbt, or .schem file")
+    imp.add_argument("--building-id", default=None, help="override building_id")
+    imp.add_argument("--origin", nargs=3, type=int, default=(0, 0, 0), metavar=("X", "Y", "Z"))
+    imp.add_argument("--rotation", type=int, choices=(0, 90, 180, 270), default=0)
+    imp.add_argument("--out-dir", type=Path, required=True, help="directory to write building.json and construction-plan.json")
+    hlth = commands.add_parser("health", help="scan workspace projects for SpatialLinter, reachability and surgical repair advice")
+    hlth.add_argument("--workspace", type=Path, default=ROOT)
+    hlth.add_argument("--include-custom", action="store_true", help="include custom_* transient project folders")
+    hlth.add_argument("--simulate", action="store_true", help="also run headless Java CpuConstructionSimulator on raw and surgically repaired projects")
+    hlth.add_argument("--out", type=Path, default=None, help="optional output JSON report path")
     add_material_parser(commands, os.environ.get("MCBUILDER_INSTANCE"))
     return cli
+
+
+def export_command(args) -> int:
+    source = args.project if args.project.is_file() else (args.project / "building.json")
+    building = Building.read(source)
+    if args.format == "nbt":
+        write_structure_nbt(building, args.out, include_air=args.include_air)
+        if args.verify_roundtrip:
+            restored = read_structure_nbt(args.out, name=building.name)
+            if args.include_air:
+                origin, maximum = building.bounds()
+                air_block = Block(BlockState("minecraft:air"))
+                expected = {
+                    (x, y, z): building.blocks.get((x, y, z), air_block)
+                    for y in range(origin[1], maximum[1] + 1)
+                    for z in range(origin[2], maximum[2] + 1)
+                    for x in range(origin[0], maximum[0] + 1)
+                }
+            else:
+                expected = {
+                    pos: blk
+                    for pos, blk in building.blocks.items()
+                    if blk.state.block_id != "minecraft:air"
+                }
+            if restored.blocks != expected:
+                raise ValueError("Structure .nbt round-trip mismatch")
+    else:
+        write_sponge_schem(building, args.out, version=args.schem_version)
+        if args.verify_roundtrip:
+            restored = read_sponge_schem(args.out, name=building.name)
+            if restored.blocks != building.blocks:
+                raise ValueError("Sponge .schem round-trip mismatch")
+    print(f"Exported {len(building.blocks)} blocks ({args.format}) -> {args.out}")
+    return 0
+
+
+def audit_command(args) -> int:
+    report = audit_project(args.project, flat_ground_y=args.ground_y)
+    if args.out is not None:
+        write_audit_report(report, args.out, args.markdown)
+    elif args.markdown is not None:
+        args.markdown.parent.mkdir(parents=True, exist_ok=True)
+        args.markdown.write_text(report.to_markdown(), encoding="utf-8", newline="\n")
+    print(report.to_markdown())
+    sim_passed = True
+    if args.simulate:
+        from src.sim_runner import simulate_building
+        sim_report = simulate_building(args.project, ground_y=args.ground_y)
+        print(sim_report.to_markdown())
+        sim_passed = sim_report.passed
+    return 0 if ((report.passed and sim_passed) or not args.strict) else 1
+
+
+def import_plan_command(args) -> int:
+    from src.construction.blueprint_import import compile_imported_survival_plan
+    bundle = compile_imported_survival_plan(
+        args.source,
+        building_id=args.building_id,
+        origin=tuple(args.origin),
+        rotation=args.rotation,
+        out_dir=args.out_dir,
+    )
+    print(
+        f"Imported {len(bundle.building.blocks)} blocks (offset={bundle.applied_offset}, "
+        f"substitutions={len(bundle.substitutions)}, audit={'PASS' if bundle.audit_report.passed else 'FAIL'}) -> {args.out_dir}"
+    )
+    return 0
+
+
+def health_command(args) -> int:
+    from src.project_health import scan_workspace_projects
+    report = scan_workspace_projects(
+        args.workspace,
+        include_custom=args.include_custom,
+        simulate=args.simulate,
+    )
+    if args.out is not None:
+        write_json(args.out, report.to_dict())
+    print(report.to_markdown())
+    return 0
 
 
 def main() -> int:
@@ -587,6 +699,14 @@ def main() -> int:
             compare_views(args)
         if args.command == "walk":
             return check_walk(args)
+        if args.command == "export":
+            return export_command(args)
+        if args.command == "audit":
+            return audit_command(args)
+        if args.command == "import-plan":
+            return import_plan_command(args)
+        if args.command == "health":
+            return health_command(args)
         if args.command == "materials":
             find_materials(args, ROOT)
     except (OSError, ValueError, KeyError, BadZipFile, subprocess.CalledProcessError) as error:

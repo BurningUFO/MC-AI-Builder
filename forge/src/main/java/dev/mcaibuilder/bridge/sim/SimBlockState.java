@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -30,6 +31,22 @@ public record SimBlockState(String id, Map<String, String> properties) {
             "minecraft:lava", "minecraft:flowing_lava", "minecraft:fire", "minecraft:soul_fire",
             "minecraft:magma_block", "minecraft:cactus", "minecraft:campfire", "minecraft:soul_campfire",
             "minecraft:sweet_berry_bush", "minecraft:wither_rose", "minecraft:powder_snow"
+    );
+    /**
+     * Blocks rejected as clicked placement support in {@code FakePlayersWorker.chooseAim} via
+     * {@code Clearance.managed(support)} (block entities, containers, beds, redstone/signal controls, rails, portals).
+     */
+    private static final Set<String> MANAGED_SUPPORT_PATHS = Set.of(
+            "chest", "trapped_chest", "ender_chest", "barrel", "shulker_box",
+            "furnace", "blast_furnace", "smoker", "hopper", "dispenser", "dropper",
+            "brewing_stand", "enchanting_table", "lectern", "beacon",
+            "jukebox", "bell", "chiseled_bookshelf", "decorated_pot",
+            "nether_portal", "end_portal", "end_portal_frame", "end_gateway",
+            "redstone_wire", "redstone_block", "redstone_torch", "redstone_wall_torch",
+            "repeater", "comparator", "redstone_lamp", "observer",
+            "piston", "sticky_piston", "piston_head", "daylight_detector",
+            "target", "lever", "tripwire", "tripwire_hook", "sculk_sensor", "farmland",
+            "rail", "powered_rail", "detector_rail", "activator_rail"
     );
 
     public SimBlockState {
@@ -116,7 +133,13 @@ public record SimBlockState(String id, Map<String, String> properties) {
     }
 
     public boolean isDoor() {
-        return path().endsWith("_door");
+        String p = path().toLowerCase(Locale.ROOT);
+        return "door".equals(p) || p.endsWith("_door");
+    }
+
+    public boolean isTrapdoor() {
+        String p = path().toLowerCase(Locale.ROOT);
+        return "trapdoor".equals(p) || p.endsWith("_trapdoor");
     }
 
     public boolean isHandOpenableDoor() {
@@ -161,7 +184,27 @@ public record SimBlockState(String id, Map<String, String> properties) {
     public boolean isLight() {
         String p = path();
         return "torch".equals(p) || "wall_torch".equals(p) || "soul_torch".equals(p)
-                || "soul_wall_torch".equals(p) || "lantern".equals(p) || "soul_lantern".equals(p);
+                || "soul_wall_torch".equals(p) || "redstone_torch".equals(p) || "redstone_wall_torch".equals(p)
+                || "lantern".equals(p) || "soul_lantern".equals(p);
+    }
+
+    public boolean isLantern() {
+        String p = path();
+        return "lantern".equals(p) || "soul_lantern".equals(p) || p.endsWith("_lantern");
+    }
+
+    public boolean isPottedPlant() {
+        return path().startsWith("potted_");
+    }
+
+    public boolean isFlowerPotOrPotted() {
+        String p = path();
+        return "flower_pot".equals(p) || p.startsWith("potted_");
+    }
+
+    public boolean isCarpet() {
+        String p = path();
+        return "carpet".equals(p) || p.endsWith("_carpet");
     }
 
     public boolean isInteractive() {
@@ -173,17 +216,22 @@ public record SimBlockState(String id, Map<String, String> properties) {
         if (isAir() || isReplaceableGroundCover()) {
             return true;
         }
-        String p = path();
+        String p = path().toLowerCase(Locale.ROOT);
         if ("torch".equals(p) || "wall_torch".equals(p) || "soul_torch".equals(p) || "soul_wall_torch".equals(p)
-                || p.endsWith("_button") || "lever".equals(p) || p.endsWith("_pressure_plate")
-                || p.endsWith("_sign") || p.endsWith("_hanging_sign") || p.endsWith("_banner")
-                || p.endsWith("_carpet")) {
+                || "redstone_torch".equals(p) || "redstone_wall_torch".equals(p)
+                || "button".equals(p) || p.endsWith("_button")
+                || "lever".equals(p) || p.endsWith("_pressure_plate")
+                || "sign".equals(p) || p.endsWith("_sign") || p.endsWith("_hanging_sign")
+                || "banner".equals(p) || p.endsWith("_banner")
+                || "carpet".equals(p) || p.endsWith("_carpet")
+                || "ladder".equals(p) || p.endsWith("_ladder")) {
             return true;
         }
         if (isDoor() && "true".equals(properties.get("open"))) {
             return true;
         }
-        if ((p.endsWith("_trapdoor") || p.endsWith("_fence_gate")) && "true".equals(properties.get("open"))) {
+        if ((isTrapdoor() || "fence_gate".equals(p) || p.endsWith("_fence_gate"))
+                && "true".equals(properties.get("open"))) {
             return true;
         }
         return false;
@@ -196,7 +244,7 @@ public record SimBlockState(String id, Map<String, String> properties) {
         if (isTopSlab()) {
             return 0.5;
         }
-        if (path().endsWith("_trapdoor") && "top".equals(properties.get("half")) && !"true".equals(properties.get("open"))) {
+        if (isTrapdoor() && "top".equals(properties.get("half")) && !"true".equals(properties.get("open"))) {
             return 0.8125;
         }
         return 0.0;
@@ -206,24 +254,24 @@ public record SimBlockState(String id, Map<String, String> properties) {
         if (isPassable()) {
             return 0.0;
         }
-        String p = path();
+        String p = path().toLowerCase(Locale.ROOT);
         if (isBottomSlab()) {
             return 0.5;
         }
         if (p.endsWith("_fence") || p.endsWith("_wall")
-                || (p.endsWith("_fence_gate") && !"true".equals(properties.get("open")))) {
+                || (("fence_gate".equals(p) || p.endsWith("_fence_gate")) && !"true".equals(properties.get("open")))) {
             return 1.5;
         }
-        if (p.endsWith("_bed")) {
+        if ("bed".equals(p) || p.endsWith("_bed")) {
             return 0.5625;
         }
-        if ("lantern".equals(p) || "soul_lantern".equals(p)) {
+        if (isLantern()) {
             return 0.625;
         }
-        if (p.endsWith("_trapdoor") && !"true".equals(properties.get("open"))) {
+        if (isTrapdoor() && !"true".equals(properties.get("open"))) {
             return "top".equals(properties.get("half")) ? 1.0 : 0.1875;
         }
-        if ("flower_pot".equals(p) || p.startsWith("potted_")) {
+        if (isFlowerPotOrPotted()) {
             return 0.375;
         }
         return 1.0;
@@ -233,14 +281,38 @@ public record SimBlockState(String id, Map<String, String> properties) {
         return isStair() && !"top".equals(properties.get("half"));
     }
 
+    /**
+     * True when stepping horizontally by {@code (dx, dz)} onto this bottom stair enters its 0.5-high front tread
+     * (i.e. movement aligns with {@code facing}, where {@code facing} marks the 1.0-high back of the stair).
+     */
+    public boolean hasStepTreadForStep(int dx, int dz) {
+        if (!hasStepTread()) {
+            return false;
+        }
+        String facing = properties.get("facing");
+        if (facing == null) {
+            return true;
+        }
+        return switch (facing) {
+            case "north" -> dx == 0 && dz == -1;
+            case "south" -> dx == 0 && dz == 1;
+            case "west" -> dx == -1 && dz == 0;
+            case "east" -> dx == 1 && dz == 0;
+            default -> false;
+        };
+    }
+
     public boolean isFaceSturdy(SimFace face) {
         if (isAir() || isLiquid() || isHazard() || isPassable()) {
             return false;
         }
-        String p = path();
-        if ("lantern".equals(p) || "soul_lantern".equals(p) || "flower_pot".equals(p) || p.startsWith("potted_")
-                || p.endsWith("_pane") || "iron_bars".equals(p) || p.endsWith("_fence") || p.endsWith("_fence_gate")
-                || isDoor() || p.endsWith("_trapdoor") || p.endsWith("_chair") || p.endsWith("_bed")) {
+        String p = path().toLowerCase(Locale.ROOT);
+        if (isLantern() || isFlowerPotOrPotted()
+                || p.endsWith("_pane") || "glass_pane".equals(p) || "iron_bars".equals(p) || p.endsWith("_bars")
+                || p.endsWith("_fence") || "fence_gate".equals(p) || p.endsWith("_fence_gate")
+                || isDoor() || isTrapdoor()
+                || "chair".equals(p) || p.endsWith("_chair") || "stool".equals(p) || p.endsWith("_stool")
+                || "bed".equals(p) || p.endsWith("_bed")) {
             return false;
         }
         if (p.endsWith("_wall")) {
@@ -263,14 +335,75 @@ public record SimBlockState(String id, Map<String, String> properties) {
         return true;
     }
 
-    /** True when a player can right-click a face of this block to place an adjacent block. */
+    /** True when {@code Block.canSupportCenter(level, pos, UP/DOWN)} holds for torches, lanterns, or flower pots. */
+    public boolean canSupportCenter(SimFace face) {
+        if (isFaceSturdy(face)) {
+            return true;
+        }
+        String p = path().toLowerCase(Locale.ROOT);
+        if (face == SimFace.UP) {
+            return p.endsWith("_fence") || p.endsWith("_wall") || "hopper".equals(p);
+        }
+        if (face == SimFace.DOWN) {
+            return p.endsWith("_fence") || p.endsWith("_wall") || "chain".equals(p)
+                    || "iron_bars".equals(p) || p.endsWith("_bars") || "hopper".equals(p);
+        }
+        return false;
+    }
+
+    public boolean isManagedSupportRejected() {
+        String p = path().toLowerCase(Locale.ROOT);
+        if (MANAGED_SUPPORT_PATHS.contains(p)) {
+            return true;
+        }
+        return p.endsWith("_chest") || p.endsWith("_barrel") || p.endsWith("_shulker_box")
+                || p.endsWith("_bed") || p.endsWith("_fancy_bed")
+                || p.endsWith("_button") || p.endsWith("_pressure_plate")
+                || p.endsWith("_rail") || p.endsWith("_sign") || p.endsWith("_hanging_sign")
+                || p.endsWith("_banner");
+    }
+
+    /**
+     * True when {@code FakePlayersWorker.chooseAim} permits right-clicking this block to place an adjacent block
+     * (rejecting air, liquids, hazards, ground cover, 0-collision thin blocks, flower pots, lanterns, and
+     * {@code Clearance.managed} interactive containers/beds/buttons/levers/pressure plates).
+     */
     public boolean canClickForSupport() {
-        return !isAir() && !isLiquid() && !isHazard() && !isReplaceableGroundCover();
+        if (isAir() || isLiquid() || isHazard() || isReplaceableGroundCover() || isPassable()) {
+            return false;
+        }
+        if (isManagedSupportRejected() || isFlowerPotOrPotted() || isLantern()) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * True when this block can structurally bear weight and propagate cantilever/arch support to masonry/framing.
+     * Excludes non-load-bearing / passable / decorative blocks (torches, lanterns, carpets, flower pots, buttons,
+     * levers, signs, banners, pressure plates, doors, beds, ladders, vines, snow).
+     */
+    public boolean isLoadBearing() {
+        if (isAir() || isLiquid() || isHazard() || isPassable()) {
+            return false;
+        }
+        String p = path().toLowerCase(Locale.ROOT);
+        if (isLight() || isLantern() || isFlowerPotOrPotted() || isDoor() || isCarpet()
+                || "bed".equals(p) || p.endsWith("_bed") || p.endsWith("_fancy_bed")
+                || "ladder".equals(p) || p.endsWith("_ladder")
+                || "candle".equals(p) || p.endsWith("_candle")
+                || "vine".equals(p) || p.endsWith("_vines") || "snow".equals(p)) {
+            return false;
+        }
+        return true;
     }
 
     public String primaryItemId() {
         if (isAir() || (isDoubleHigh() && isUpperHalf())) {
             return null;
+        }
+        if (isPottedPlant()) {
+            return "minecraft:flower_pot";
         }
         if ("minecraft:wall_torch".equals(id)) {
             return "minecraft:torch";
@@ -278,7 +411,23 @@ public record SimBlockState(String id, Map<String, String> properties) {
         if ("minecraft:soul_wall_torch".equals(id)) {
             return "minecraft:soul_torch";
         }
+        if ("minecraft:redstone_wall_torch".equals(id)) {
+            return "minecraft:redstone_torch";
+        }
         return id;
+    }
+
+    public String pottedPlantItemId() {
+        if (!isPottedPlant()) {
+            return null;
+        }
+        String plant = path().substring("potted_".length());
+        if ("azalea_bush".equals(plant)) {
+            plant = "azalea";
+        } else if ("flowering_azalea_bush".equals(plant)) {
+            plant = "flowering_azalea";
+        }
+        return namespace() + ":" + plant;
     }
 
     public int itemUnits() {
